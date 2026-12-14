@@ -122,7 +122,8 @@ def test_gateways_and_failure_isolation(store, monkeypatch):
             assert results[0]["inserted"] == 1
 
     asyncio.run(execute())
-    report = web_report(store, 0)
+    # Include retries recorded in the current millisecond (exclusive end).
+    report = web_report(store, 0, now_ms() + 1)
     assert report["sources"][W.id]["attempts"] == 2
     assert report["sources"][T.id]["raw_anchors"] == 3
     assert report["backfill"]["new_rows"] == 1
@@ -184,7 +185,7 @@ def test_gdelt_article_reused_for_list_and_detail(store, monkeypatch):
     assert row["verified_published_at_ms"] == t - 100 and row["published_at_ms"] is None
     assert row["summary"] == "Test summary" and len(row["web_observations"]) == 2
     assert "Test summary" in brief(store)
-    assert web_report(store, t)["added_summaries"] == 1
+    assert web_report(store, t, now_ms() + 1)["added_summaries"] == 1
     assert not list(web.eligible(store, [T]))
 
 
