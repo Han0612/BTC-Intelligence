@@ -331,6 +331,9 @@ def parse_article(source, body, collected, target):
     def normalize(text):
         return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
 
+    if source.id == "web-treasury" and normalize(target["title"]) and normalize(title) in {"", "press releases", "press release", "u s department of the treasury"}:
+        candidates = [title] + [clean_text(str(n.get_all_text()), 500) for n in page.css("h2")[:20]]
+        title = max(candidates, key=lambda v: SequenceMatcher(None, normalize(v), normalize(target["title"])).ratio())
     if (
         not normalize(title)
         or not normalize(target["title"])
@@ -399,6 +402,12 @@ def parse_article(source, body, collected, target):
         )[:8]
     ]
     excerpt = next((p for p in paragraphs if len(p) >= 70), "")
+    if source.id == "web-treasury" and not excerpt:
+        for node in page.css(".field--name-field-news-body p, main p, [role=main] p")[:30]:
+            text = clean_text(str(node.get_all_text()), 600)
+            if len(text) >= 70 and re.search(r"\b(?:washington|treasury|ofac|sanctions?)\b",text,re.I):
+                excerpt = text
+                break
     summary = meta.get("description") or meta.get("og:description") or excerpt
     if not (stamp or summary or modified):
         raise FetchError("未发现可补充的文章字段", "PARTIAL", http_status=200)

@@ -3,7 +3,7 @@ import re
 from dataclasses import asdict, dataclass
 
 RULE_VERSION = "m2-quality-2.0"
-NEWS_RULE_VERSION = "m25a-news-2.2"
+NEWS_RULE_VERSION = "m25b-news-2.3"
 BTC = r"\b(?:bitcoin|btc|xbt|биткоин|біткоїн)\b|比特[币幣]|ビットコイン|비트코인"
 CRYPTO = BTC + r"|\b(?:crypto|binance|ethereum|stablecoin|tether|usdt|coinbase)\b|加密[货貨][币幣]|稳定币|币安"
 
@@ -68,6 +68,23 @@ def classify_news(title: str, summary: str = "", official: bool = False) -> News
                 category=topic;importance="High";evidence=[match.group(0)]
                 paths=[next(item[3] for item in TOPICS if item[0]==topic)]
                 content_type="MAJOR_GEOPOLITICAL" if topic=="GEOPOLITICS" else "MAJOR_MACRO_FINANCIAL"
+                break
+
+    # M2.5-B. Restrict to specific official actions. Reviews are not fresh crises.
+    if official and not consumer and not direct and category == "OTHER":
+        rules = [
+            ("FINANCIAL_RISK","Medium",r"\bfinancial stability oversight council\b.{0,160}\b(?:nonbank|annual report|designations?)\b"),
+            ("ENERGY","High",r"\boperation economic outcast\b.{0,40}\btargets?\b.{0,40}\boil network\b"),
+            ("GEOPOLITICS","Medium",r"\boperation economic outcast\b.{0,45}\btargets?\b.{0,45}\bbranches\b.{0,55}\bbank\b"),
+            ("GEOPOLITICS","Medium",r"\bremarks from (?:the )?secretary of the treasury .{1,60} on operation economic outcast\b"),
+            ("GEOPOLITICS","Medium",r"\b\d+ days of operation economic outcast\b.{0,100}\biranian regime\b"),
+        ]
+        for topic,level,pattern in rules:
+            matched = re.search(pattern,head,re.I)
+            if matched:
+                category,importance,evidence = topic,level,[matched.group(0)]
+                paths = [next(x[3] for x in TOPICS if x[0]==topic)]
+                content_type = "MAJOR_GEOPOLITICAL" if topic=="GEOPOLITICS" else "MAJOR_MACRO_FINANCIAL"
                 break
     if direct and not consumer:
         content_type="CRYPTO_DIRECT"
