@@ -93,7 +93,7 @@ class IntelStore:
         self.db = self.base.connection
         self.db.execute("PRAGMA foreign_keys=ON")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 4:
+        if version > 5:
             self.close()
             raise ValueError("数据库版本高于当前程序，拒绝迁移")
         try:
@@ -102,6 +102,7 @@ class IntelStore:
             migrate(self.db)
             self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3,?)",(now_ms(),))
             self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (4,?)", (now_ms(),))
+            self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (5,?)", (now_ms(),))
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -165,7 +166,7 @@ class IntelStore:
     def _save_articles(self, source, articles, *, run_mode="manual", checked_at=None, bootstrap=False, previous_check=None):
         inserted = 0
         for article in articles:
-            analysis = classify_news(article["title"],article["summary"],source.kind == "official")
+            analysis = classify_news(article["title"],article["summary"],source.kind in {"official", "web"})
             a = analysis.record()
             old = self.db.execute("SELECT * FROM news_articles WHERE source_id=? AND (external_id=? OR url=?)",
                                   (source.id,article["external_id"],article["url"])).fetchone()
@@ -301,7 +302,7 @@ class IntelStore:
         news_count,comment_count=0,0
         with self.db:
             for row in self.db.execute("SELECT a.*,s.kind FROM news_articles a JOIN source_health s ON s.source_id=a.source_id").fetchall():
-                a=classify_news(row["title"],row["summary"],row["kind"]=="official").record()
+                a=classify_news(row["title"],row["summary"],row["kind"] in {"official", "web"}).record()
                 values={"category":a["category"],"content_type":a["content_type"],"relevance":a["relevance"],"importance":a["importance"],"verification":"UNVERIFIED" if row["kind"] == "discovery" else a["verification"],
                         "assets":json.dumps(a["assets"]),"paths":json.dumps(a["paths"],ensure_ascii=False),
                         "evidence":json.dumps(a["evidence"],ensure_ascii=False),"analysis_version":a["version"]}

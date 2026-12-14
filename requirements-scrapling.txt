@@ -1,0 +1,2 @@
+-r requirements.lock
+scrapling==0.5.4

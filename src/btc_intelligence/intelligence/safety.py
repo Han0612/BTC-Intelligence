@@ -9,6 +9,7 @@ FETCH_HOSTS = frozenset({
     "decrypt.co", "cointelegraph.com", "www.coindesk.com", "feeds.content.dowjones.io",
     "www.cnbc.com", "feeds.bloomberg.com", "www.federalreserve.gov", "www.sec.gov",
     "hn.algolia.com", "hacker-news.firebaseio.com",
+    "home.treasury.gov", "www.whitehouse.gov",
     "api.gdeltproject.org", "data.gdeltproject.org",
 })
 
@@ -47,7 +48,10 @@ def article_url_key(url: str) -> str:
     parts = urlsplit(public_url(url))
     query = [(name, value) for name, value in parse_qsl(parts.query, keep_blank_values=True)
              if not (name == "mod" and value.startswith("rss_"))]
-    return urlunsplit(("", parts.hostname.removeprefix("www."), parts.path, urlencode(sorted(query)), ""))
+    path = parts.path
+    if parts.hostname in {"www.whitehouse.gov","home.treasury.gov"}:
+        path = path.rstrip("/") or "/"
+    return urlunsplit(("", parts.hostname.removeprefix("www."), path, urlencode(sorted(query)), ""))
 
 
 class Cleaner(HTMLParser):

@@ -14,7 +14,7 @@ from .report import brief
 from .service import IntelService
 from .storage import IntelStore
 
-COMMANDS={"news","social","intel-run","sources","events","news-latest","comments","brief","intel-stats","evaluate","analyze","gdelt-stats"}
+COMMANDS={"news","social","intel-run","sources","events","news-latest","comments","brief","intel-stats","evaluate","analyze","gdelt-stats","web-enrich","web-stats"}
 
 
 def bounded_hours(value):
@@ -25,6 +25,16 @@ def bounded_hours(value):
 
 
 def add_commands(commands,positive_seconds):
+    detail = commands.add_parser("web-enrich", help="仅补充一条允许访问的官方新闻")
+    choice = detail.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--article-id",type=int)
+    choice.add_argument("--priority",action="store_true",help="仅选一篇高重要性或直接相关新闻")
+    web = commands.add_parser("web-stats",help="网页请求、入库与增量")
+    web.add_argument("--hours",type=bounded_hours,default=24)
+    web.add_argument("--since-ms",type=int)
+    web.add_argument("--until-ms",type=int)
+    web.add_argument("--m2-db",type=Path)
+    web.add_argument("--gdelt-db",type=Path)
     for name,help_text in [("news","单次采集真实 RSS 新闻"),("social","单次采集真实社区评论"),("intel-run","持续采集新闻与评论")]:
         parser=commands.add_parser(name,help=help_text)
         parser.add_argument("--source",action="append",help="仅指定来源 ID，可重复指定")
@@ -57,12 +67,23 @@ async def execute(args,settings):
     store=IntelStore(settings.db_path)
     try:
         store.register(sources)
+        if args.command=="web-stats":
+            from ..models import now_ms
+            from .web_stats import web_report
+            start = args.since_ms or (args.until_ms or now_ms())-args.hours*3600000
+            print(json.dumps(web_report(store,start,args.until_ms,args.m2_db,args.gdelt_db),ensure_ascii=False,indent=2))
+            return 0
         if args.command=="analyze":
             print(json.dumps(store.reanalyze(),ensure_ascii=False,indent=2))
             return 0
-        if args.command in {"news","social","intel-run"}:
+        if args.command in {"news","social","intel-run","web-enrich"}:
             async with httpx.AsyncClient(trust_env=False,follow_redirects=False,headers={"User-Agent":"BTCIntelligence/0.2 personal-research RSS reader"}) as client:
                 service=IntelService(store,sources,config,client,gdelt_profile=getattr(args,"gdelt_profile","global"))
+                if args.command=="web-enrich":
+                    from .web import enrich
+                    result = await enrich(service,args.article_id)
+                    print(json.dumps(result,ensure_ascii=False,indent=2))
+                    return 0 if result["status"]=="OK" else 2
                 if args.command!="intel-run":
                     result=await service.once(args.command,getattr(args,"source",None))
                     print(json.dumps(result,ensure_ascii=False,indent=2))
