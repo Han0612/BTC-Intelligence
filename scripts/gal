@@ -1,0 +1,17 @@
+#!/bin/zsh
+set -eu
+unsetopt BG_NICE
+umask 077
+root=${0:A:h:h:h}
+cd "$root/dev"
+export BTC_DB_PATH="$root/acceptance.sqlite3" BTC_LOG_DIR="$root/logs" PYTHONDONTWRITEBYTECODE=1
+py="${GAL_PYTHON:-$root/.venv/bin/python}"
+[[ -x "$py" ]] || { echo "请设置 GAL_PYTHON 指向独立环境的 Python" >&2; exit 1; }
+case "${1:-}" in
+  start)
+    nohup "$py" -u scripts/m25a_verify.py run --seconds 86400 >>"$root/gal.log" 2>&1 </dev/null &
+    echo "GAL 启动请求已提交，使用 status 核对运行状态"
+    ;;
+  status|report|stop) exec "$py" scripts/m25a_verify.py "$1" ;;
+  *) echo 'usage: gal start|status|report|stop' >&2; exit 2 ;;
+esac

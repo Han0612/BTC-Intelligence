@@ -129,3 +129,21 @@ kind = "social"
 url = "https://oauth.reddit.com/"
 enabled = false
 restriction = "外部 Data API 待平台批准、OAuth 与用途许可；未申请、未采集，不等同于已接通。"
+
+# GDELT 是显式选择的发现渠道，常规 M2 轮询不会自动启用。
+[[sources]]
+id = "gdelt"
+name = "GDELT DOC ArtList"
+kind = "discovery"
+url = "https://api.gdeltproject.org/api/v2/doc/doc"
+interval = 300
+access_status = "PUBLIC_INDEX"
+
+[[sources]]
+id = "gdelt-gal"
+name = "GDELT GAL RSS"
+kind = "discovery"
+url = "https://data.gdeltproject.org/gdeltv3/gal/feed.rss"
+interval = 120
+stale_hours = 1
+access_status = "PUBLIC_INDEX"

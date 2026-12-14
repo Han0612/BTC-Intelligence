@@ -1,5 +1,7 @@
 import asyncio
 import json
+import socket
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import httpx
@@ -85,6 +87,42 @@ def test_timeout_retry_and_rate_limit_respects_retry_after(monkeypatch):
     asyncio.run(scenario())
 
 
+@asynccontextmanager
+async def local_websocket(handler):
+    try:
+        server = await serve(handler, "127.0.0.1", 0)
+    except PermissionError:
+        # Some test environments forbid listeners. Exercise the same handshake,
+        # frames and close sequence over a fresh connected pair on every retry.
+        from websockets.asyncio.server import Server, ServerConnection
+        from websockets.server import ServerProtocol
+
+        class PairedServer(Server):
+            def is_serving(self):
+                return True
+
+        paired = PairedServer(handler)
+
+        @asynccontextmanager
+        async def open_pair(url, **kw):
+            client, peer = socket.socketpair()
+            with client, peer:
+                transport, _ = await asyncio.get_running_loop().connect_accepted_socket(
+                    lambda: ServerConnection(ServerProtocol(), paired), peer
+                )
+                try:
+                    async with real_connect("ws://localhost/", sock=client, **kw) as ws:
+                        yield ws
+                finally:
+                    transport.close()
+
+        yield open_pair
+    else:
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            yield lambda url, **kw: real_connect(f"ws://127.0.0.1:{port}", **kw)
+
+
 def test_websocket_disconnect_reconnect_invalid_and_duplicate_messages(tmp_path, monkeypatch):
     """真实本地 WebSocket 协议测试；消息为合成数据，不访问交易所。"""
     async def scenario():
@@ -110,9 +148,8 @@ def test_websocket_disconnect_reconnect_invalid_and_duplicate_messages(tmp_path,
 
         settings = replace(Settings(), db_path=path)
         # 本例单独验证 WebSocket，REST 任务替换为等待任务，不调用外部接口。
-        async with serve(handler, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            monkeypatch.setattr("btc_intelligence.service.connect", lambda url, **kw: real_connect(f"ws://127.0.0.1:{port}", **kw))
+        async with local_websocket(handler) as connect_local:
+            monkeypatch.setattr("btc_intelligence.service.connect", connect_local)
             async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500))) as client:
                 collector = Collector(replace(settings, history_minutes=1), store, BinanceREST(settings, client))
                 monkeypatch.setattr(collector, "backoff", lambda failures: 0.01)

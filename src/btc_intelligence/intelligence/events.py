@@ -2,13 +2,15 @@
 import json
 
 from ..models import now_ms
-from .analysis import RULE_VERSION,same_event
+from .analysis import NEWS_RULE_VERSION,same_event
 
 
 def publisher(row):
     origin=row.get('origin','')
     if origin.startswith('wire:'):
         return origin[5:].strip().lower().replace('associated press','ap')
+    if origin.startswith('publisher:'):
+        return origin.removeprefix('publisher:')
     return row.get('publisher_id') or row['source_id']
 
 
@@ -20,13 +22,15 @@ def evidence_counts(evidence):
         return index
     for i,left in enumerate(evidence):
         for j,right in enumerate(evidence[:i]):
-            if publisher(left)==publisher(right) or left['content_hash']==right['content_hash'] or left['title'].casefold()==right['title'].casefold():
+            same_url = left.get('url_key') and left['url_key'] == right.get('url_key')
+            if same_url or publisher(left)==publisher(right) or left['content_hash']==right['content_hash'] or left['title'].casefold()==right['title'].casefold():
                 parents[root(i)]=root(j)
     reps=[];seen=set()
     for row in sorted(evidence,key=lambda x:x['published_at_ms'] or x['first_seen_ms'],reverse=True):
         key=publisher(row)
         if key not in seen:reps.append(row);seen.add(key)
-    return {'article_count':len(evidence),'source_count':len({e['source_id'] for e in evidence}),
+    articles = {e.get('url_key') or e.get('url') or e['id'] for e in evidence}
+    return {'article_count':len(articles),'source_count':len({e['source_id'] for e in evidence}),
             'independent_publisher_count':len({publisher(e) for e in evidence}),
             'independent_report_groups':len({root(i) for i in range(len(evidence))}),
             'publisher_names':sorted({publisher(e) for e in evidence}),'representative_evidence':reps}
@@ -41,18 +45,23 @@ def rebuild(store):
         old.setdefault(row[0],set()).add(row[1])
     memberships={frozenset(ids):event_id for event_id,ids in old.items()}
     groups=[]
+    url_groups = {}
     for article in articles:
         timestamp=article['published_at_ms'] or article['first_seen_ms']
-        match=None
-        for group in reversed(groups):
-            anchor=group[0]
-            if article['category']==anchor['category'] and timestamp-(anchor['published_at_ms'] or anchor['first_seen_ms'])<=72*3600000 and same_event(article['title'],anchor['title'],article['category']):
-                match=group;break
-        if match is None:groups.append([article])
-        else:match.append(article)
+        match = url_groups.get(article['url_key'])
+        if match is None:
+            for group in reversed(groups):
+                anchor=group[0]
+                if article['category']==anchor['category'] and timestamp-(anchor['published_at_ms'] or anchor['first_seen_ms'])<=72*3600000 and same_event(article['title'],anchor['title'],article['category']):
+                    match=group;break
+        if match is None:
+            match = []
+            groups.append(match)
+        match.append(article)
+        url_groups[article['url_key']] = match
     with db:
         for row in db.execute('SELECT * FROM news_event_links').fetchall():
-            db.execute('INSERT OR IGNORE INTO event_link_history VALUES(?,?,?,?,?)',(row['event_id'],row['article_id'],row['reason'],RULE_VERSION,now_ms()))
+            db.execute('INSERT OR IGNORE INTO event_link_history VALUES(?,?,?,?,?)',(row['event_id'],row['article_id'],row['reason'],NEWS_RULE_VERSION,now_ms()))
         db.execute('DELETE FROM news_event_links')
         db.execute('UPDATE news_events SET active=0')
         for group in groups:
@@ -61,10 +70,10 @@ def rebuild(store):
             level=max((a['importance'] for a in group),key=lambda value:{'Low':0,'Medium':1,'High':2,'Critical':3}[value])
             if event_id is None:
                 event_id=db.execute('''INSERT INTO news_events(title,category,importance,relevance,first_seen_ms,last_seen_ms,paths,aggregation_version,active)
-                 VALUES(?,?,?,?,?,?,?,?,1)''',(anchor['title'],anchor['category'],level,anchor['relevance'],first,last,anchor['paths'],RULE_VERSION)).lastrowid
+                 VALUES(?,?,?,?,?,?,?,?,1)''',(anchor['title'],anchor['category'],level,anchor['relevance'],first,last,anchor['paths'],NEWS_RULE_VERSION)).lastrowid
             else:
                 db.execute('UPDATE news_events SET active=1,title=?,category=?,importance=?,relevance=?,paths=?,aggregation_version=? WHERE id=?',
-                           (anchor['title'],anchor['category'],level,anchor['relevance'],anchor['paths'],RULE_VERSION,event_id))
+                           (anchor['title'],anchor['category'],level,anchor['relevance'],anchor['paths'],NEWS_RULE_VERSION,event_id))
             for article in group:
                 db.execute('INSERT INTO news_event_links VALUES(?,?,?)',(event_id,article['id'],'同一主张/事故的72小时内进展；不表示事实已证实'))
     return len(groups)

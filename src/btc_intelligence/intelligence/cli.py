@@ -7,12 +7,14 @@ import httpx
 
 from .config import load_intel_config,load_sources
 from .evaluation import evaluate
+from .gdelt import QUERIES
+from .gdelt_stats import coverage_report
 from .queries import source_health,event_rows,latest_news,latest_comments,stats
 from .report import brief
 from .service import IntelService
 from .storage import IntelStore
 
-COMMANDS={"news","social","intel-run","sources","events","news-latest","comments","brief","intel-stats","evaluate","analyze"}
+COMMANDS={"news","social","intel-run","sources","events","news-latest","comments","brief","intel-stats","evaluate","analyze","gdelt-stats"}
 
 
 def bounded_hours(value):
@@ -26,10 +28,13 @@ def add_commands(commands,positive_seconds):
     for name,help_text in [("news","单次采集真实 RSS 新闻"),("social","单次采集真实社区评论"),("intel-run","持续采集新闻与评论")]:
         parser=commands.add_parser(name,help=help_text)
         parser.add_argument("--source",action="append",help="仅指定来源 ID，可重复指定")
+        if name != "social":
+            parser.add_argument("--gdelt-profile", choices=tuple(QUERIES), default="global", help="GDELT 发现主题")
         if name=="intel-run":
             parser.add_argument("--seconds",type=positive_seconds,help="限时运行；不指定则持续运行")
     for name,help_text in [("sources","数据源健康与覆盖状态"),("events","最近重大事件与证据"),("news-latest","查询最新真实新闻"),
-                           ("comments","查询最新真实相关评论"),("intel-stats","分平台情绪与事件热度"),("brief","生成中文情报简报"),("evaluate","规则分类人工样本评测"),("analyze","按当前规则重算本地记录，不请求外部服务")]:
+                           ("comments","查询最新真实相关评论"),("intel-stats","分平台情绪与事件热度"),("brief","生成中文情报简报"),("evaluate","规则分类人工样本评测"),("analyze","按当前规则重算本地记录，不请求外部服务"),
+                           ("gdelt-stats","GDELT 发现覆盖、来源成功率及稳态时效对比")]:
         parser=commands.add_parser(name,help=help_text)
         parser.add_argument("--json",action="store_true",help="输出 JSON")
         if name not in {"sources","evaluate","analyze"}:
@@ -57,7 +62,7 @@ async def execute(args,settings):
             return 0
         if args.command in {"news","social","intel-run"}:
             async with httpx.AsyncClient(trust_env=False,follow_redirects=False,headers={"User-Agent":"BTCIntelligence/0.2 personal-research RSS reader"}) as client:
-                service=IntelService(store,sources,config,client)
+                service=IntelService(store,sources,config,client,gdelt_profile=getattr(args,"gdelt_profile","global"))
                 if args.command!="intel-run":
                     result=await service.once(args.command,getattr(args,"source",None))
                     print(json.dumps(result,ensure_ascii=False,indent=2))
@@ -86,6 +91,8 @@ async def execute(args,settings):
             result=latest_comments(store,args.hours,args.limit)
         elif args.command=="intel-stats":
             result=stats(store,args.hours,config.min_samples)
+        elif args.command=="gdelt-stats":
+            result=coverage_report(store,args.hours)
         else:
             result=stats(store,args.hours,config.min_samples) if args.json else brief(store,args.hours,config.min_samples)
             if args.output:
@@ -93,7 +100,7 @@ async def execute(args,settings):
                 args.output.write_text(json.dumps(result,ensure_ascii=False,indent=2)+"\n" if args.json else result,encoding="utf-8")
         if isinstance(result,str):
             print(result)
-        elif args.json or args.command=="intel-stats":
+        elif args.json or args.command in {"intel-stats", "gdelt-stats"}:
             print(json.dumps(result,ensure_ascii=False,indent=2))
         elif args.command=="sources":
             for row in result:

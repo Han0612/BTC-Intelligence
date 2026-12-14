@@ -22,9 +22,10 @@ class Transport:
         self.config = config
         self.slots = asyncio.Semaphore(config.concurrency)
 
-    async def get(self, url, headers=None, params=None):
+    async def get(self, url, headers=None, params=None, *, attempts=None):
         url = fetch_url(url)
-        for attempt in range(self.config.retries):
+        attempts = self.config.retries if attempts is None else attempts
+        for attempt in range(attempts):
             try:
                 async with self.slots:
                     async with self.client.stream("GET",url,headers=headers,params=params,timeout=self.config.timeout) as response:
@@ -49,10 +50,10 @@ class Transport:
             except FetchError:
                 raise
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code < 500 or attempt+1 == self.config.retries:
+                if exc.response.status_code < 500 or attempt+1 == attempts:
                     raise FetchError(f"HTTP {exc.response.status_code}","HTTP_ERROR",http_status=exc.response.status_code) from None
             except (httpx.HTTPError, OSError) as exc:
-                if attempt+1 == self.config.retries:
+                if attempt+1 == attempts:
                     # 不记录完整请求或 Authorization，避免泄露潜在凭据。
                     raise FetchError(f"{type(exc).__name__}：请求失败（已有限重试）","NETWORK_ERROR") from None
             await asyncio.sleep(min(2**attempt,8))

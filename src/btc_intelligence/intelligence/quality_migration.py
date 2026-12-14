@@ -1,4 +1,7 @@
-"""M2 质量修复追加迁移；原始表不删除，旧关联重算前留档。"""
+"""新闻质量与发现渠道的追加迁移。"""
+
+from .safety import article_url_key
+
 def migrate(db):
     additions={
         'news_articles':{'content_type':"TEXT NOT NULL DEFAULT 'UNCLASSIFIED'",'discovery_kind':"TEXT NOT NULL DEFAULT 'LEGACY_UNCLASSIFIED'",'source_checked_at_ms':'INTEGER','discovery_delay_ms':'INTEGER','delay_quality':"TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN'",'verified_published_at_ms':'INTEGER','verified_time_basis':'TEXT'},
@@ -22,4 +25,18 @@ def migrate(db):
         if statement.strip():db.execute(statement)
     if 'anchor_article_id' not in {r[1] for r in db.execute('PRAGMA table_info(event_reviews)')}:
         db.execute('ALTER TABLE event_reviews ADD COLUMN anchor_article_id INTEGER REFERENCES news_articles(id)')
-    db.execute('PRAGMA user_version=3')
+    if 'url_key' not in {r[1] for r in db.execute('PRAGMA table_info(news_articles)')}:
+        db.execute("ALTER TABLE news_articles ADD COLUMN url_key TEXT NOT NULL DEFAULT ''")
+        rows = db.execute("SELECT id,url FROM news_articles").fetchall()
+        db.executemany("UPDATE news_articles SET url_key=? WHERE id=?",
+                       [(article_url_key(row["url"]), row["id"]) for row in rows])
+    db.execute("CREATE INDEX IF NOT EXISTS news_url_key ON news_articles(url_key)")
+    db.execute("""CREATE TABLE IF NOT EXISTS gdelt_discoveries (
+        url_key TEXT NOT NULL, source_id TEXT NOT NULL, profile TEXT NOT NULL, query TEXT NOT NULL,
+        article_id INTEGER NOT NULL REFERENCES news_articles(id), url TEXT NOT NULL, title TEXT NOT NULL,
+        domain TEXT NOT NULL, indexed_at_ms INTEGER, indexed_raw TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, discovery_kind TEXT NOT NULL,
+        PRIMARY KEY(url_key,source_id,profile)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS gdelt_first_seen ON gdelt_discoveries(first_seen_ms)")
+    db.execute('PRAGMA user_version=4')

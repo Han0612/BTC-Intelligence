@@ -9,6 +9,7 @@ FETCH_HOSTS = frozenset({
     "decrypt.co", "cointelegraph.com", "www.coindesk.com", "feeds.content.dowjones.io",
     "www.cnbc.com", "feeds.bloomberg.com", "www.federalreserve.gov", "www.sec.gov",
     "hn.algolia.com", "hacker-news.firebaseio.com",
+    "api.gdeltproject.org", "data.gdeltproject.org",
 })
 
 
@@ -39,6 +40,14 @@ def fetch_url(url: str) -> str:
     if parts.scheme != "https" or parts.hostname not in FETCH_HOSTS or parts.port not in {None, 443}:
         raise ValueError("请求目标不在已审查的数据源 HTTPS 白名单中")
     return safe
+
+
+def article_url_key(url: str) -> str:
+    """Match the same article across RSS and discovery links, preserving functional query fields."""
+    parts = urlsplit(public_url(url))
+    query = [(name, value) for name, value in parse_qsl(parts.query, keep_blank_values=True)
+             if not (name == "mod" and value.startswith("rss_"))]
+    return urlunsplit(("", parts.hostname.removeprefix("www."), parts.path, urlencode(sorted(query)), ""))
 
 
 class Cleaner(HTMLParser):
