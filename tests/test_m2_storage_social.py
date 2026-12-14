@@ -26,10 +26,10 @@ def test_repeatable_additive_migration_preserves_m1_and_schema_version(tmp_path)
     for _ in range(2):
         store=IntelStore(path)
         assert tuple(store.db.execute("SELECT * FROM candles").fetchone())==before
-        assert store.db.execute("PRAGMA user_version").fetchone()[0]==4
+        assert store.db.execute("PRAGMA user_version").fetchone()[0]==5
         store.close()
     original=Store(path)
-    assert original.connection.execute("PRAGMA user_version").fetchone()[0]==4
+    assert original.connection.execute("PRAGMA user_version").fetchone()[0]==5
     original.close()
 
 

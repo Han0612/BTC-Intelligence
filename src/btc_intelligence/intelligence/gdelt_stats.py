@@ -26,7 +26,7 @@ def coverage_report(store, hours=24, *, at=None, since=None):
     rss = [dict(row) for row in db.execute("""
         SELECT a.*,s.publisher_id,l.event_id FROM news_articles a
         JOIN source_health s USING(source_id) JOIN news_event_links l ON a.id=l.article_id
-        WHERE s.kind!='discovery' AND a.first_seen_ms>=? AND a.first_seen_ms<?
+        WHERE s.kind NOT IN ('discovery','web') AND a.first_seen_ms>=? AND a.first_seen_ms<?
         ORDER BY a.first_seen_ms,a.id""", (start, end))]
     hits = [dict(row) for row in db.execute("""
         SELECT d.*,a.category,a.relevance,a.importance,a.assets,a.published_at_ms,l.event_id
@@ -44,7 +44,7 @@ def coverage_report(store, hours=24, *, at=None, since=None):
         first_hit.setdefault(row["url_key"], row)
     prior_rss = {row[0] for row in db.execute("""
         SELECT DISTINCT url_key FROM news_articles JOIN source_health USING(source_id)
-        WHERE kind!='discovery' AND first_seen_ms<?""", (start,))}
+        WHERE kind NOT IN ('discovery','web') AND first_seen_ms<?""", (start,))}
     for key in prior_rss:
         first_rss.pop(key, None)
     rss = [r for r in rss if r["url_key"] not in prior_rss]
@@ -55,7 +55,7 @@ def coverage_report(store, hours=24, *, at=None, since=None):
     # 以前已有原始 RSS 报道的事件也不计作新增，即使该报道早于比较窗口。
     existing_events = {row[0] for row in db.execute("""
         SELECT DISTINCT l.event_id FROM news_event_links l JOIN news_articles a ON a.id=l.article_id
-        JOIN source_health s USING(source_id) WHERE s.kind!='discovery' AND a.first_seen_ms<?""", (end,))}
+        JOIN source_health s USING(source_id) WHERE s.kind NOT IN ('discovery','web') AND a.first_seen_ms<?""", (end,))}
     candidate_events = {row["event_id"] for row in candidates}
     prior_events = {r[0] for r in db.execute("""
         SELECT DISTINCT l.event_id FROM gdelt_discoveries d JOIN news_event_links l USING(article_id)
@@ -114,7 +114,7 @@ def coverage_report(store, hours=24, *, at=None, since=None):
     steady = [r for r in added if r["discovery_kind"] == "MONITOR_NEW"]
     baseline = {publisher(dict(r)) for r in db.execute("""
         SELECT origin,source_id,publisher_id FROM news_articles JOIN source_health USING(source_id)
-        WHERE kind!='discovery' AND first_seen_ms<?""", (end,))}
+        WHERE kind NOT IN ('discovery','web') AND first_seen_ms<?""", (end,))}
     first_event = {}
     for r in first_hit.values():
         first_event.setdefault(r["event_id"], r["url_key"])

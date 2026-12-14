@@ -16,10 +16,12 @@ def latest_news(store,hours=24,limit=10):
     for row in rows:
         audit=store.db.execute('SELECT * FROM article_validations WHERE article_id=? ORDER BY checked_at_ms DESC,id DESC LIMIT 1',(row['id'],)).fetchone()
         discovery = row['source_kind'] == 'discovery'
+        row["web_observations"] = [dict(x) for x in store.db.execute(
+            "SELECT * FROM web_observations WHERE article_id=?", (row["id"],))]
         row['collection_status']='DISCOVERY_ONLY' if discovery else 'COLLECTED'
         row['effective_published_at_ms']=row['verified_published_at_ms'] or row['published_at_ms']
         row['publication_time_basis']=row['verified_time_basis'] or (
-            'GDELT 线索未提供原媒体发布时间' if discovery else 'RSS源报告时间，未独立核实初始发布时间'
+            'GDELT 线索未提供原媒体发布时间' if discovery else ('公开网页标注时间' if row['source_kind']=='web' else 'RSS源报告时间，未独立核实初始发布时间')
         )
         row['page_validation']=dict(audit) if audit else {'publisher_status':'NOT_CHECKED','access_status':'NOT_CHECKED'}
     return rows
@@ -46,6 +48,10 @@ def source_health(store,at=None):
             ).fetchone()[0]
             row["latest_gdelt_time_utc"] = utc_iso(content_time)
             row["content_time_basis"] = "GAL RSS 条目时间" if row["source_id"] == "gdelt-gal" else "DOC seendate"
+        if row["kind"] == "web":
+            row["latest_content_observation_ms"] = row["last_success_ms"]
+            row["last_web_request"] = next((dict(x) for x in store.db.execute(
+                "SELECT * FROM web_requests WHERE source_id=? ORDER BY id DESC LIMIT 1",(row["source_id"],))),None)
         row["content_stale"] = content_time is None or at-content_time > row["stale_hours"]*3600000
         row["published_age_hours"] = round((at-row["last_published_ms"])/3600000,2) if row["last_published_ms"] else None
         row["collection_lag_seconds"] = round((row["last_attempt_ms"]-row["last_published_ms"])/1000,1) if row["last_published_ms"] and row["last_attempt_ms"] else None
@@ -60,7 +66,7 @@ def source_health(store,at=None):
         check=row.get('last_check_result','NEVER')
         if not row['enabled']:
             effective='RESTRICTED' if row.get('access_status')=='RESTRICTED' else ('NOT_CONFIGURED' if row.get('access_status')=='NOT_CONFIGURED' else 'DISABLED')
-        elif check in {'NETWORK_ERROR','HTTP_ERROR','RESTRICTED','PARTIAL'}:
+        elif check in {'DEPENDENCY_ERROR','STRUCTURE_CHANGED','NETWORK_ERROR','HTTP_ERROR','RESTRICTED','PARTIAL'}:
             effective=check
         elif row['status'] not in {'OK','NEVER'}:
             effective='NETWORK_ERROR' if 'Timeout' in (row['last_error'] or '') else 'HTTP_ERROR'
@@ -103,6 +109,8 @@ def event_rows(store,hours=24,limit=20,at=None):
         for item in evidence:
             item['effective_published_at_ms']=item['verified_published_at_ms'] or item['published_at_ms']
             health=store.health(item['source_id'])
+            item["web_observations"] = [dict(x) for x in store.db.execute(
+                "SELECT source_id,method,url,published_at_ms,updated_at_ms,canonical,summary,last_seen_ms FROM web_observations WHERE article_id=?", (item["id"],))]
             item['publisher_id']=health.get('publisher_id') or item['source_id']
         row.update(evidence_counts(evidence))
         row['event_count']=1
@@ -192,7 +200,7 @@ def stats(store,hours=24,min_samples=20,at=None):
             if len(times)>=2 and max(times)-min(times)<=3600000:
                 alerts.append({"kind":"多源密集报道候选","event_id":event["id"],"status":"待核实，含首次回填可能",
                                "reason":f"{event['publisher_count']} 家媒体、转载去重后 {event['independent_candidates']} 组候选；不等同于独立证实"})
-    news_sources=[s for s in health if s["enabled"] and s["kind"] not in {"social", "discovery"}]
+    news_sources=[s for s in health if s["enabled"] and s["kind"] not in {"social", "discovery", "web"}]
     news_coverage=[coverage(store,s["source_id"],previous,at) for s in news_sources]
     comparable=bool(news_coverage) and all(s.startswith("可比较") for s in news_coverage)
     density_status="可比较" if comparable else ("不完整" if "不完整" in news_coverage else "样本不足")
@@ -215,4 +223,4 @@ def stats(store,hours=24,min_samples=20,at=None):
             "missing_news_time":store.db.execute("SELECT COUNT(*) FROM news_articles WHERE published_at_ms IS NULL").fetchone()[0],
             "missing_comment_time":store.db.execute("SELECT COUNT(*) FROM social_comments WHERE published_at_ms IS NULL AND deleted=0").fetchone()[0],
             "sentiment":social,"density_comparison":density_status,"alerts":alerts,
-            "health":health,"quality":"不完整" if any(s['enabled'] and s['kind']!='discovery' and s['quality']=='不完整' for s in health) else "当前订阅源可用，仍有未授权覆盖缺口"}
+            "health":health,"quality":"不完整" if any(s['enabled'] and s['kind'] not in {'discovery','web'} and s['quality']=='不完整' for s in health) else "当前订阅源可用，仍有未授权覆盖缺口"}

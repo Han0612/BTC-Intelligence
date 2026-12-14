@@ -30,6 +30,10 @@ def migrate(db):
         rows = db.execute("SELECT id,url FROM news_articles").fetchall()
         db.executemany("UPDATE news_articles SET url_key=? WHERE id=?",
                        [(article_url_key(row["url"]), row["id"]) for row in rows])
+    if db.execute("PRAGMA user_version").fetchone()[0] == 4:
+        for table in ("news_articles","gdelt_discoveries"):
+            for row in db.execute(f"SELECT rowid,url FROM {table} WHERE url LIKE 'https://home.treasury.gov/%' OR url LIKE 'https://www.whitehouse.gov/%'").fetchall():
+                db.execute(f"UPDATE OR IGNORE {table} SET url_key=? WHERE rowid=?",(article_url_key(row[1]),row[0]))
     db.execute("CREATE INDEX IF NOT EXISTS news_url_key ON news_articles(url_key)")
     db.execute("""CREATE TABLE IF NOT EXISTS gdelt_discoveries (
         url_key TEXT NOT NULL, source_id TEXT NOT NULL, profile TEXT NOT NULL, query TEXT NOT NULL,
@@ -39,4 +43,15 @@ def migrate(db):
         PRIMARY KEY(url_key,source_id,profile)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS gdelt_first_seen ON gdelt_discoveries(first_seen_ms)")
-    db.execute('PRAGMA user_version=4')
+    db.execute("""CREATE TABLE IF NOT EXISTS web_observations(
+        source_id TEXT NOT NULL, url_key TEXT NOT NULL, article_id INTEGER NOT NULL REFERENCES news_articles(id),
+        method TEXT NOT NULL, url TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, discovery_kind TEXT NOT NULL,
+        published_at_ms INTEGER, updated_at_ms INTEGER, summary TEXT, excerpt TEXT, canonical TEXT,
+        metadata TEXT NOT NULL, inserted INTEGER NOT NULL, added_time INTEGER NOT NULL,
+        added_summary INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(source_id,url_key,method))""")
+    db.execute("CREATE INDEX IF NOT EXISTS web_article ON web_observations(article_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS web_requests(
+        id INTEGER PRIMARY KEY,source_id TEXT NOT NULL,method TEXT NOT NULL,started_ms INTEGER NOT NULL,
+        status TEXT NOT NULL,http_status INTEGER,reason TEXT,article_id INTEGER,raw_count INTEGER,valid_count INTEGER)""")
+    db.execute('PRAGMA user_version=5')

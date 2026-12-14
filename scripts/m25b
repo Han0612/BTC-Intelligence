@@ -1,0 +1,40 @@
+#!/bin/zsh
+set -eu
+unsetopt BG_NICE
+umask 077
+cd "${0:A:h:h}"
+B="$PWD/.."
+export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 BTC_DB_PATH="$B/acceptance.sqlite3" BTC_LOG_DIR="$B/logs"
+unset PYTHONHOME
+if [[ ! -f "$BTC_DB_PATH" || -L "$BTC_DB_PATH" || "$BTC_DB_PATH" -ef "$B/../btc.sqlite3" || "$BTC_DB_PATH" -ef "$B/../m25a-20261214/acceptance.sqlite3" ]]; then
+  echo "拒绝打开非独立验收数据库" >&2
+  exit 1
+fi
+py="$B/venv315/bin/python"
+if [[ -f "$B/selected-312" ]]; then py="$B/venv312/bin/python"; fi
+case "${1:-}" in
+ install)
+   for version in 315 312; do
+     candidate="$B/venv$version/bin/python"
+     [[ -x "$candidate" ]] || continue
+     flags=()
+     if [[ -d "$B/wheels$version" ]]; then flags=(--no-index --find-links "$B/wheels$version"); fi
+     if "$candidate" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --retries 1 "${flags[@]}" -r requirements-scrapling.txt && "$candidate" -m pip check && "$candidate" -c 'from scrapling import Selector; assert Selector("<p>ok</p>").css("p::text").get()=="ok"'; then
+       "$candidate" -m pip freeze --exclude-editable > "$B/requirements-$version.lock"
+       if [[ "$version" = 312 ]]; then touch "$B/selected-312"; else rm -f "$B/selected-312"; fi
+       echo "安装与选择器检查通过，依赖清单 $B/requirements-$version.lock"
+       exit 0
+     fi
+   done
+   exit 1 ;;
+ start)
+   "$py" -c 'from scrapling import Selector' || { echo '请先执行 scripts/m25b install'; exit 1; }
+   nohup "$py" -u scripts/web_run.py run "${2:-925}" >> "$B/web.log" 2>&1 </dev/null &
+   echo "任务已提交，用 scripts/m25b status 确认" ;;
+ status|report|stop) exec "$py" scripts/web_run.py "$1" ;;
+ once) case "${2:-}" in web-treasury|web-whitehouse) exec "$py" -m btc_intelligence news --source "$2" ;; *) exit 2 ;; esac ;;
+ enrich) if [[ "${2:-}" = priority ]]; then exec "$py" -m btc_intelligence web-enrich --priority; fi
+   exec "$py" -m btc_intelligence web-enrich --article-id "$2" ;;
+ test) export BTC_DB_PATH="$B/tests.sqlite3"; exec "$py" -m pytest -q ;;
+ *) echo 'scripts/m25b install | test | start [925] | status | report | stop | once web-treasury | enrich priority | enrich ID'; exit 2 ;;
+esac

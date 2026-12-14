@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["httpx>=0.28,<0.29", "websockets>=15,<17", "defusedxml>=0.7.1,<0.8"]
 
 [project.optional-dependencies]
+scrapling = ["scrapling==0.5.4"]
 dev = ["pytest>=8,<10"]
 
 [project.scripts]

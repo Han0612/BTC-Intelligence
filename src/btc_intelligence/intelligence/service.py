@@ -28,6 +28,9 @@ class IntelService:
         fetched,inserted = 0,0
         try:
             async with asyncio.timeout(180 if source.kind=="social" else self.config.timeout*self.config.retries+10):
+                if source.kind == "web":
+                    from .web import collect
+                    return await collect(self.store, self.http, source, started, run_mode, health)
                 if source.kind == "discovery":
                     return await gdelt.collect(
                         self.store, self.http, source, self.gdelt_profile, started, run_mode, health
@@ -63,14 +66,15 @@ class IntelService:
                 log.info("新闻来源 %s：HTTP %s，%s，获取 %s，新增 %s",source.id,code,status,fetched,inserted)
                 return {"source":source.id,"status":status,"http_status":code,"fetched":fetched,"inserted":inserted,"rejected":rejected}
         except asyncio.CancelledError:
-            self.store.finish_run(source,started,"CANCELLED",fetched,inserted,"任务安全停止；已提交数据保留",run_mode=run_mode)
+            self.store.finish_run(source,started,"CANCELLED",fetched,inserted,"任务安全停止；已提交数据保留",
+                                  run_mode=run_mode,next_allowed=self.store.health(source.id)["next_allowed_ms"])
             raise
         except Exception as exc:
             # 隔离单来源错误；仅记录异常类型/已清理的自有错误，不输出外部响应或凭据。
             error = str(exc) if isinstance(exc,FetchError) else type(exc).__name__+"：采集失败"
             status = exc.status if isinstance(exc,FetchError) else "ERROR"
             retry_at = exc.retry_at if isinstance(exc,FetchError) else 0
-            if source.kind == "discovery":
+            if source.kind in {"discovery","web"}:
                 retry_at = max(retry_at, started + source.interval * 1000)
             self.store.finish_run(source,started,"ERROR" if status in {"HTTP_ERROR","NETWORK_ERROR"} else status,fetched,inserted,error,next_allowed=retry_at,http_status=getattr(exc,'http_status',None),run_mode=run_mode,check_result=status)
             log.warning("来源 %s 失败：%s",source.id,error)
@@ -79,7 +83,7 @@ class IntelService:
     def select(self, mode="all", ids=None):
         sources = [s for s in self.sources if s.enabled and (mode=="all" or (s.kind=="social")==(mode=="social"))]
         if not ids:
-            sources = [s for s in sources if s.kind != "discovery"]
+            sources = [s for s in sources if s.kind not in {"discovery","web"}]
         if ids:
             unknown = set(ids)-{s.id for s in self.sources}
             if unknown:

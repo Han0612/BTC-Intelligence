@@ -34,6 +34,9 @@ def brief(store,hours=24,min_samples=20):
         lines.append(f"  发布机构列表：{', '.join(event['publisher_names'])}；最早报道发布 {utc_iso(event['earliest_published_ms']) or '缺失'}；首次发现 {utc_iso(event['first_seen_ms'])}。计数覆盖整组原始文章，以下按机构展示代表报道，完整列表见 events --json。")
         for evidence in event["representative_evidence"][:5]:
             lines.append(f"  - 原始报道：{link(evidence['source_id'],evidence['url'])}；发布 {utc_iso(evidence['effective_published_at_ms']) or '缺失'}；发现 {utc_iso(evidence['first_seen_ms'])}；{VERIFY[evidence['verification']]}。")
+            for observation in evidence.get("web_observations", []):
+                if observation["method"]=="DETAIL":
+                    lines.append("    - 网页补充（同一报道）："+link(observation["source_id"],observation["url"])+" "+markdown_text(excerpt(observation["summary"] or "")))
         lines.append('  核验依据：'+markdown_text(event['review_rationale']))
         lines.append('  核实范围（不扩展到其他报道细节）：'+markdown_text(event['review_claim']))
         for review in event['claim_reviews']:

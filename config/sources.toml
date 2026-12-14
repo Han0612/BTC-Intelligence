@@ -147,3 +147,26 @@ url = "https://data.gdeltproject.org/gdeltv3/gal/feed.rss"
 interval = 120
 stale_hours = 1
 access_status = "PUBLIC_INDEX"
+
+# Opt-in HTML adapters. Never scheduled by a plain M2 intel-run.
+[[sources]]
+id = "web-treasury"
+publisher_id = "us_treasury"
+name = "US Treasury Press Releases"
+kind = "web"
+url = "https://home.treasury.gov/news/press-releases"
+enabled = true
+interval = 300
+stale_hours = 168
+access_status = "PUBLIC_HTML"
+
+[[sources]]
+id = "web-whitehouse"
+publisher_id = "whitehouse"
+name = "White House Presidential Actions"
+kind = "web"
+url = "https://www.whitehouse.gov/presidential-actions/"
+enabled = true
+interval = 300
+stale_hours = 168
+access_status = "PUBLIC_HTML"
