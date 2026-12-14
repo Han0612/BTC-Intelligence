@@ -5,8 +5,8 @@ from pathlib import Path
 
 from ..database import Store
 from ..models import now_ms
-from .analysis import classify_news, classify_comment, comment_relevance, same_event, RULE_VERSION
-from .safety import digest
+from .analysis import classify_news, classify_comment, comment_relevance, same_event, NEWS_RULE_VERSION
+from .safety import article_url_key, digest
 from .quality_migration import migrate
 
 MIGRATION = """
@@ -93,7 +93,7 @@ class IntelStore:
         self.db = self.base.connection
         self.db.execute("PRAGMA foreign_keys=ON")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 3:
+        if version > 4:
             self.close()
             raise ValueError("数据库版本高于当前程序，拒绝迁移")
         try:
@@ -101,6 +101,7 @@ class IntelStore:
             self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (2,?)", (now_ms(),))
             migrate(self.db)
             self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3,?)",(now_ms(),))
+            self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (4,?)", (now_ms(),))
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -155,59 +156,113 @@ class IntelStore:
                                 (headers.get("etag"),headers.get("last-modified"),source.id))
 
     def save_articles(self, source, articles, *, run_mode="manual", checked_at=None, bootstrap=False, previous_check=None):
-        inserted = 0
         with self.db:
-            for article in articles:
-                analysis = classify_news(article["title"],article["summary"],source.kind == "official")
-                a = analysis.record()
-                old = self.db.execute("SELECT * FROM news_articles WHERE source_id=? AND (external_id=? OR url=?)",
-                                      (source.id,article["external_id"],article["url"])).fetchone()
-                fields = dict(article,source_id=source.id,first_seen_ms=old["first_seen_ms"] if old else article["collected_at_ms"],
-                              category=a["category"],content_type=a["content_type"],assets=json.dumps(a["assets"]),relevance=a["relevance"],importance=a["importance"],
-                              verification=a["verification"],paths=json.dumps(a["paths"],ensure_ascii=False),
-                              evidence=json.dumps(a["evidence"],ensure_ascii=False),analysis_version=RULE_VERSION)
-                fields['source_checked_at_ms']=checked_at or article['collected_at_ms']
-                if old:
-                    delay=old['first_seen_ms']-article['published_at_ms'] if article['published_at_ms'] is not None else None
-                    quality=old['delay_quality']
-                    if delay is None:quality='MISSING_TIME'
-                    elif delay<0:quality='NEGATIVE_TIME_ANOMALY'
-                    elif old['published_at_ms']!=article['published_at_ms']:quality='SOURCE_TIME_CHANGED'
-                    fields.update(discovery_delay_ms=delay,delay_quality=quality)
-                if not old:
-                    published=article["published_at_ms"]
-                    if bootstrap:
-                        discovery_kind="INITIAL_BACKFILL"
-                    elif run_mode!="continuous":
-                        discovery_kind="MANUAL_DISCOVERY"
-                    elif not previous_check or (checked_at or article["collected_at_ms"])-previous_check>source.interval*3000:
-                        discovery_kind="RECOVERY_BACKFILL"
-                    elif published is not None and published<previous_check-source.interval*1000:
-                        discovery_kind="LATE_SOURCE_ARRIVAL"
-                    else:
-                        discovery_kind="MONITOR_NEW"
-                    delay=article["collected_at_ms"]-published if published is not None else None
-                    delay_quality="MISSING_TIME" if delay is None else ("NEGATIVE_TIME_ANOMALY" if delay<0 else ("VALID_MONITOR" if discovery_kind=="MONITOR_NEW" else "EXCLUDED_"+discovery_kind))
-                    fields.update(discovery_kind=discovery_kind,source_checked_at_ms=checked_at or article["collected_at_ms"],discovery_delay_ms=delay,delay_quality=delay_quality)
-                if old:
-                    # 来源 ID 改变时保持既有身份；更新时间和内容，首次发现时间不变。
-                    fields["external_id"] = old["external_id"]
-                    cols = [k for k in fields if k not in {"source_id","external_id","first_seen_ms"}]
-                    self.db.execute("UPDATE news_articles SET " + ",".join(k+"=?" for k in cols) + " WHERE id=?",
-                                    [fields[k] for k in cols] + [old["id"]])
-                    article_id = old["id"]
+            return self._save_articles(
+                source, articles, run_mode=run_mode, checked_at=checked_at,
+                bootstrap=bootstrap, previous_check=previous_check,
+            )
+
+    def _save_articles(self, source, articles, *, run_mode="manual", checked_at=None, bootstrap=False, previous_check=None):
+        inserted = 0
+        for article in articles:
+            analysis = classify_news(article["title"],article["summary"],source.kind == "official")
+            a = analysis.record()
+            old = self.db.execute("SELECT * FROM news_articles WHERE source_id=? AND (external_id=? OR url=?)",
+                                  (source.id,article["external_id"],article["url"])).fetchone()
+            fields = dict(article,source_id=source.id,first_seen_ms=old["first_seen_ms"] if old else article["collected_at_ms"],
+                          category=a["category"],content_type=a["content_type"],assets=json.dumps(a["assets"]),relevance=a["relevance"],importance=a["importance"],
+                          verification="UNVERIFIED" if source.kind == "discovery" else a["verification"],paths=json.dumps(a["paths"],ensure_ascii=False),
+                          evidence=json.dumps(a["evidence"],ensure_ascii=False),analysis_version=a["version"])
+            fields['url_key'] = article_url_key(article['url'])
+            fields['source_checked_at_ms']=checked_at or article['collected_at_ms']
+            if old:
+                delay=old['first_seen_ms']-article['published_at_ms'] if article['published_at_ms'] is not None else None
+                quality=old['delay_quality']
+                if delay is None:quality='MISSING_TIME'
+                elif delay<0:quality='NEGATIVE_TIME_ANOMALY'
+                elif old['published_at_ms']!=article['published_at_ms']:quality='SOURCE_TIME_CHANGED'
+                fields.update(discovery_delay_ms=delay,delay_quality=quality)
+            if not old:
+                published=article["published_at_ms"]
+                if bootstrap:
+                    discovery_kind="INITIAL_BACKFILL"
+                elif run_mode!="continuous":
+                    discovery_kind="MANUAL_DISCOVERY"
+                elif not previous_check or (checked_at or article["collected_at_ms"])-previous_check>source.interval*3000:
+                    discovery_kind="RECOVERY_BACKFILL"
+                elif published is not None and published<previous_check-source.interval*1000:
+                    discovery_kind="LATE_SOURCE_ARRIVAL"
                 else:
-                    cols = list(fields)
-                    cursor = self.db.execute("INSERT INTO news_articles("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")",[fields[k] for k in cols])
-                    article_id = cursor.lastrowid
-                    inserted += 1
-                self.db.execute("INSERT OR IGNORE INTO article_revisions VALUES(?,?,?,?,?)",
-                                (article_id,fields["content_hash"],fields["collected_at_ms"],fields["title"],fields["summary"]))
-                for observation in ([dict(old)] if old else [])+[fields]:
-                    key=digest(str(observation['published_at_ms'])+'|'+str(observation['published_raw'])+'|'+observation['time_quality'])
-                    self.db.execute('INSERT OR IGNORE INTO article_time_history VALUES(?,?,?,?,?,?)',(article_id,key,observation['collected_at_ms'],observation['published_at_ms'],observation['published_raw'],observation['time_quality']))
-                self._link_event(article_id,fields)
+                    discovery_kind="MONITOR_NEW"
+                delay=article["collected_at_ms"]-published if published is not None else None
+                delay_quality="MISSING_TIME" if delay is None else ("NEGATIVE_TIME_ANOMALY" if delay<0 else ("VALID_MONITOR" if discovery_kind=="MONITOR_NEW" else "EXCLUDED_"+discovery_kind))
+                fields.update(discovery_kind=discovery_kind,source_checked_at_ms=checked_at or article["collected_at_ms"],discovery_delay_ms=delay,delay_quality=delay_quality)
+            if old:
+                # 来源 ID 改变时保持既有身份；更新时间和内容，首次发现时间不变。
+                fields["external_id"] = old["external_id"]
+                cols = [k for k in fields if k not in {"source_id","external_id","first_seen_ms"}]
+                self.db.execute("UPDATE news_articles SET " + ",".join(k+"=?" for k in cols) + " WHERE id=?",
+                                [fields[k] for k in cols] + [old["id"]])
+                article_id = old["id"]
+            else:
+                cols = list(fields)
+                cursor = self.db.execute("INSERT INTO news_articles("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")",[fields[k] for k in cols])
+                article_id = cursor.lastrowid
+                inserted += 1
+            self.db.execute("INSERT OR IGNORE INTO article_revisions VALUES(?,?,?,?,?)",
+                            (article_id,fields["content_hash"],fields["collected_at_ms"],fields["title"],fields["summary"]))
+            for observation in ([dict(old)] if old else [])+[fields]:
+                key=digest(str(observation['published_at_ms'])+'|'+str(observation['published_raw'])+'|'+observation['time_quality'])
+                self.db.execute('INSERT OR IGNORE INTO article_time_history VALUES(?,?,?,?,?,?)',(article_id,key,observation['collected_at_ms'],observation['published_at_ms'],observation['published_raw'],observation['time_quality']))
+            self._link_event(article_id,fields)
         return inserted
+
+    def save_gdelt(self, source, hits, profile, query, batch, previous_success, started):
+        """Persist the search hit and link it to the same article whenever possible."""
+        counts = dict(article_rows_inserted=0, backfill_discoveries=0, monitor_discoveries=0,
+                      late_discoveries=0, unknown_index_discoveries=0, new_urls=0)
+        with self.db:
+            for article, domain, raw_seen, indexed_at in hits:
+                key = article_url_key(article["url"])
+                found_at = article["collected_at_ms"]
+                if batch != "CONTINUOUS":
+                    kind = batch
+                elif indexed_at is None:
+                    kind = "UNKNOWN_INDEX_TIME"
+                elif indexed_at < previous_success:
+                    kind = "LATE_INDEX"
+                else:
+                    kind = "MONITOR_NEW"
+                first_match = self.db.execute(
+                    "SELECT 1 FROM gdelt_discoveries WHERE url_key=?", (key,)
+                ).fetchone()
+                existing = self.db.execute(
+                    """SELECT a.id FROM news_articles a JOIN source_health s USING(source_id)
+                    WHERE a.url_key=? ORDER BY (s.kind='discovery'),a.id LIMIT 1""",
+                    (key,),
+                ).fetchone()
+                if existing is None:
+                    counts["article_rows_inserted"] += self._save_articles(
+                        source, [article], checked_at=started, bootstrap=batch != "CONTINUOUS"
+                    )
+                    existing = self.db.execute(
+                        "SELECT id FROM news_articles WHERE source_id=? AND url=?", (source.id, article["url"])
+                    ).fetchone()
+                self.db.execute("""INSERT INTO gdelt_discoveries
+                    (url_key, source_id, profile, query, article_id, url, title, domain,
+                     indexed_at_ms, indexed_raw, first_seen_ms, last_seen_ms, discovery_kind)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(url_key,source_id,profile) DO UPDATE SET
+                    last_seen_ms=MAX(gdelt_discoveries.last_seen_ms,excluded.last_seen_ms)""",
+                    (key, source.id, profile, query, existing["id"], article["url"], article["title"],
+                     domain, indexed_at, raw_seen, found_at, found_at, kind),
+                )
+                if first_match is None:
+                    counts["new_urls"] += 1
+                    metric = {"MONITOR_NEW": "monitor_discoveries", "LATE_INDEX": "late_discoveries",
+                              "UNKNOWN_INDEX_TIME": "unknown_index_discoveries"}.get(kind, "backfill_discoveries")
+                    counts[metric] += 1
+        return counts
 
     def _link_event(self, article_id, article):
         existing = self.db.execute("SELECT event_id FROM news_event_links WHERE article_id=?", (article_id,)).fetchone()
@@ -215,20 +270,24 @@ class IntelStore:
             # 规则重算时更新单报道事件标签，保留原报道和修订记录。
             if self.db.execute("SELECT COUNT(*) FROM news_event_links WHERE event_id=?",(existing[0],)).fetchone()[0]==1:
                 self.db.execute("UPDATE news_events SET category=?,importance=?,relevance=?,paths=?,aggregation_version=? WHERE id=?",
-                                (article["category"],article["importance"],article["relevance"],article["paths"],RULE_VERSION,existing[0]))
+                                (article["category"],article["importance"],article["relevance"],article["paths"],NEWS_RULE_VERSION,existing[0]))
             return
         stamp = article["published_at_ms"] or article["first_seen_ms"]
         candidates = self.db.execute("""SELECT DISTINCT e.* FROM news_events e JOIN news_event_links l ON l.event_id=e.id
          JOIN news_articles a ON a.id=l.article_id WHERE e.category=? AND ABS(COALESCE(a.published_at_ms,a.first_seen_ms)-?)<=129600000""",
                                     (article["category"],stamp)).fetchall()
-        event = next((e for e in candidates if same_event(article["title"],e["title"],article["category"])),None)
+        exact = self.db.execute("""SELECT e.* FROM news_events e JOIN news_event_links l ON e.id=l.event_id
+            JOIN news_articles a ON a.id=l.article_id WHERE e.active=1 AND a.url_key=? ORDER BY e.id LIMIT 1""",
+            (article["url_key"],),
+        ).fetchone()
+        event = exact or next((e for e in candidates if same_event(article["title"],e["title"],article["category"])),None)
         if event:
             event_id = event["id"]
             self.db.execute("UPDATE news_events SET last_seen_ms=MAX(last_seen_ms,?) WHERE id=?",(article["first_seen_ms"],event_id))
-            reason = "同类事件、36小时内，标题共同实词和相似度满足保守阈值；仍需核实"
+            reason = "同一原始文章 URL，经不同渠道发现" if exact else "同类事件、36小时内，标题共同实词和相似度满足保守阈值；仍需核实"
         else:
             event_id = self.db.execute("""INSERT INTO news_events(title,category,importance,relevance,first_seen_ms,last_seen_ms,paths,aggregation_version)
-             VALUES(?,?,?,?,?,?,?,?)""",(article["title"],article["category"],article["importance"],article["relevance"],article["first_seen_ms"],article["first_seen_ms"],article["paths"],RULE_VERSION)).lastrowid
+             VALUES(?,?,?,?,?,?,?,?)""",(article["title"],article["category"],article["importance"],article["relevance"],article["first_seen_ms"],article["first_seen_ms"],article["paths"],NEWS_RULE_VERSION)).lastrowid
             reason = "首次报道建立候选事件；未推断因果或实际行情反应"
         self.db.execute("INSERT INTO news_event_links VALUES(?,?,?)", (event_id,article_id,reason))
 
@@ -243,7 +302,7 @@ class IntelStore:
         with self.db:
             for row in self.db.execute("SELECT a.*,s.kind FROM news_articles a JOIN source_health s ON s.source_id=a.source_id").fetchall():
                 a=classify_news(row["title"],row["summary"],row["kind"]=="official").record()
-                values={"category":a["category"],"content_type":a["content_type"],"relevance":a["relevance"],"importance":a["importance"],"verification":a["verification"],
+                values={"category":a["category"],"content_type":a["content_type"],"relevance":a["relevance"],"importance":a["importance"],"verification":"UNVERIFIED" if row["kind"] == "discovery" else a["verification"],
                         "assets":json.dumps(a["assets"]),"paths":json.dumps(a["paths"],ensure_ascii=False),
                         "evidence":json.dumps(a["evidence"],ensure_ascii=False),"analysis_version":a["version"]}
                 self.db.execute("UPDATE news_articles SET "+",".join(k+"=?" for k in values)+" WHERE id=?",[*values.values(),row["id"]])
@@ -259,7 +318,7 @@ class IntelStore:
                 comment_count+=1
         from .events import rebuild
         event_count=rebuild(self)
-        return {"news_reanalyzed":news_count,"comments_reanalyzed":comment_count,"events":event_count,"version":RULE_VERSION,"external_requests":0}
+        return {"news_reanalyzed":news_count,"comments_reanalyzed":comment_count,"events":event_count,"version":NEWS_RULE_VERSION,"external_requests":0}
 
     def save_comment(self, comment, sentiment):
         old = self.db.execute("SELECT 1 FROM social_comments WHERE platform=? AND comment_id=?", (comment["platform"],comment["comment_id"])).fetchone()

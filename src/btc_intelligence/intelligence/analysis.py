@@ -3,8 +3,9 @@ import re
 from dataclasses import asdict, dataclass
 
 RULE_VERSION = "m2-quality-2.0"
-BTC = r"\b(?:bitcoin|btc|xbt)\b|比特币"
-CRYPTO = BTC + r"|\b(?:crypto|binance|ethereum|stablecoin|tether|usdt|coinbase)\b|加密货币|稳定币|币安"
+NEWS_RULE_VERSION = "m25a-news-2.2"
+BTC = r"\b(?:bitcoin|btc|xbt|биткоин|біткоїн)\b|比特[币幣]|ビットコイン|비트코인"
+CRYPTO = BTC + r"|\b(?:crypto|binance|ethereum|stablecoin|tether|usdt|coinbase)\b|加密[货貨][币幣]|稳定币|币安"
 
 # 顺序是可解释的监控优先级，不是涨跌判断。
 TOPICS = [
@@ -32,7 +33,7 @@ class NewsAnalysis:
     assets: list[str]
     paths: list[str]
     evidence: list[str]
-    version: str = RULE_VERSION
+    version: str = NEWS_RULE_VERSION
     content_type: str = "UNRELATED"
 
     def record(self):
@@ -49,6 +50,8 @@ def classify_news(title: str, summary: str = "", official: bool = False) -> News
     # 强事件信号优先于普通关键词；只在主标题不足时使用摘要补充同一主张。
     geo = re.sub(r"\btrade war\b", "trade_conflict", head)
     gates = [
+        # A rate decision or forecast leads the story even when a conflict explains it.
+        ("MONETARY_POLICY", r"\b(?:bank of england|federal reserve|central bank)\b.{0,55}\b(?:hike|raise|cut|lower|hold|keep|maintain)\b.{0,26}\b(?:interest rates?|rates?)\b|\bminutes of the federal open market committee\b", head),
         ("GEOPOLITICS", r"\b(?:war|military conflict|invasion|airstrikes?|missile attacks?|ceasefire|sanctions)\b|战争|军事冲突|空袭|导弹袭击|制裁|停火", geo),
         ("GEOPOLITICS", r"(?:iran|israel|russia|ukraine|gulf|hormuz).*(?:conflict|military|negotiations|strikes|attack)|(?:conflict|military|negotiations|strikes|attack).*(?:iran|israel|russia|ukraine|gulf|hormuz)|美伊.*谈判|冲突升级", geo),
         ("MONETARY_POLICY", r"\b(?:fomc|federal reserve|fed|central bank|ecb|boj|bank of japan)\b.*(?:statement|rate|policy|decision|speech|liquidity|cut|hike)|美联储|央行.*(?:政策|利率|降息|加息)|利率决议", head),

@@ -26,10 +26,10 @@ def test_repeatable_additive_migration_preserves_m1_and_schema_version(tmp_path)
     for _ in range(2):
         store=IntelStore(path)
         assert tuple(store.db.execute("SELECT * FROM candles").fetchone())==before
-        assert store.db.execute("PRAGMA user_version").fetchone()[0]==3
+        assert store.db.execute("PRAGMA user_version").fetchone()[0]==4
         store.close()
     original=Store(path)
-    assert original.connection.execute("PRAGMA user_version").fetchone()[0]==3
+    assert original.connection.execute("PRAGMA user_version").fetchone()[0]==4
     original.close()
 
 
@@ -39,7 +39,7 @@ def test_news_identity_revisions_and_cross_publisher_evidence_kept(tmp_path):
         s1=Source("test1","test1","macro","https://decrypt.co/feed")
         s2=replace(s1,id="test2")
         store.register([s1,s2])
-        articles,_=parse_feed(XML,s1,now_ms())
+        articles,_=parse_feed(XML,s1,1793491200000)
         assert store.save_articles(s1,articles)==1
         first=store.db.execute("SELECT first_seen_ms FROM news_articles").fetchone()[0]
         assert store.save_articles(s1,articles)==0
@@ -54,7 +54,7 @@ def test_news_identity_revisions_and_cross_publisher_evidence_kept(tmp_path):
         assert store.db.execute("SELECT COUNT(*) FROM news_articles").fetchone()[0]==2
         assert store.db.execute("SELECT COUNT(*) FROM news_events").fetchone()[0]==1
         assert store.db.execute("SELECT COUNT(*) FROM news_event_links").fetchone()[0]==2
-        event=event_rows(store,hours=720)[0]
+        event=event_rows(store,hours=720,at=1793491200000)[0]
         assert event["publisher_count"]==2
         assert event["independent_candidates"]==1  # 相同标题/正文转载不能视为两个证据。
         before=[tuple(r) for r in store.db.execute("SELECT id,title,first_seen_ms,collected_at_ms,published_at_ms FROM news_articles ORDER BY id")]

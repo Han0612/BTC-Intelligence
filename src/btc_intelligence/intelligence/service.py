@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from ..models import now_ms
+from . import gdelt
 from .rss import parse_feed
 from .social import HackerNewsAdapter
 from .transport import FetchError, Transport
@@ -10,9 +11,10 @@ log = logging.getLogger(__name__)
 
 
 class IntelService:
-    def __init__(self, store, sources, config, client):
+    def __init__(self, store, sources, config, client, *, gdelt_profile="global"):
         self.store,self.sources,self.config = store,sources,config
         self.http = Transport(client,config)
+        self.gdelt_profile = gdelt_profile
         self.store.register(sources)
 
     async def collect_source(self, source, *, run_mode=None):
@@ -26,6 +28,10 @@ class IntelService:
         fetched,inserted = 0,0
         try:
             async with asyncio.timeout(180 if source.kind=="social" else self.config.timeout*self.config.retries+10):
+                if source.kind == "discovery":
+                    return await gdelt.collect(
+                        self.store, self.http, source, self.gdelt_profile, started, run_mode, health
+                    )
                 if source.id == "hn":
                     stats = await HackerNewsAdapter(self.http,self.store,self.config).collect()
                     fetched,inserted = stats["fetched"],stats["inserted"]
@@ -57,19 +63,23 @@ class IntelService:
                 log.info("新闻来源 %s：HTTP %s，%s，获取 %s，新增 %s",source.id,code,status,fetched,inserted)
                 return {"source":source.id,"status":status,"http_status":code,"fetched":fetched,"inserted":inserted,"rejected":rejected}
         except asyncio.CancelledError:
-            self.store.finish_run(source,started,"CANCELLED",fetched,inserted,"任务安全停止；已提交数据保留")
+            self.store.finish_run(source,started,"CANCELLED",fetched,inserted,"任务安全停止；已提交数据保留",run_mode=run_mode)
             raise
         except Exception as exc:
             # 隔离单来源错误；仅记录异常类型/已清理的自有错误，不输出外部响应或凭据。
             error = str(exc) if isinstance(exc,FetchError) else type(exc).__name__+"：采集失败"
             status = exc.status if isinstance(exc,FetchError) else "ERROR"
             retry_at = exc.retry_at if isinstance(exc,FetchError) else 0
+            if source.kind == "discovery":
+                retry_at = max(retry_at, started + source.interval * 1000)
             self.store.finish_run(source,started,"ERROR" if status in {"HTTP_ERROR","NETWORK_ERROR"} else status,fetched,inserted,error,next_allowed=retry_at,http_status=getattr(exc,'http_status',None),run_mode=run_mode,check_result=status)
             log.warning("来源 %s 失败：%s",source.id,error)
             return {"source":source.id,"status":status,"error":error}
 
     def select(self, mode="all", ids=None):
         sources = [s for s in self.sources if s.enabled and (mode=="all" or (s.kind=="social")==(mode=="social"))]
+        if not ids:
+            sources = [s for s in sources if s.kind != "discovery"]
         if ids:
             unknown = set(ids)-{s.id for s in self.sources}
             if unknown:

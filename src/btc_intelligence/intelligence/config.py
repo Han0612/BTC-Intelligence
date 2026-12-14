@@ -64,4 +64,9 @@ def load_sources(path: Path = Path("config/sources.toml")) -> list[Source]:
             raise ValueError("来源间隔不得低于 120 秒，新鲜度阈值至少 1 小时")
         if source.enabled:
             fetch_url(source.url)
+        if source.kind == "discovery":
+            from .gdelt import GAL_URL, URL
+            minimum = 300 if source.url == URL else 120
+            if source.url not in {URL, GAL_URL} or source.interval < minimum:
+                raise ValueError("GDELT 须使用官方入口与保守轮询间隔")
     return sources
