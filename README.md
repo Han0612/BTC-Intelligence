@@ -210,3 +210,45 @@ M2 模块位于 `src/btc_intelligence/intelligence/`：
 ```
 
 `analyze` 重算派生分类与事件关联，保留原文和首次发现时间；它不做网络核验。21分钟观察不能代表7×24稳定性。
+
+## M3-A · BTCUSDT 线性永续行情
+
+从独立工作树根目录运行。只访问 Binance、Bybit 公开市场数据；OKX 仅在预检出现。项目命令按当前目录使用 `data/derivatives.sqlite3`，不读取 BTC_DB_PATH。已有独立环境可跳过安装。Mac Python 3.15 复验环境如下。
+
+```bash
+/opt/homebrew/bin/python3.15 -m venv .venv
+.venv/bin/python -m pip install -r requirements-m25b-macos-py315.lock -e .
+.venv/bin/python -m pip check
+.venv/bin/python -m pytest -q
+```
+
+首次运行可先测连通性，再补历史。预检标准输出为 JSON，进度写到标准错误。补数返回每家失败的请求窗口数量。前台运行、后台运行、手动补数共用一把独占锁，按顺序执行。
+
+```bash
+.venv/bin/btc-intelligence derivatives-preflight --seconds 600 --json > data/preflight.json
+.venv/bin/btc-intelligence derivatives-backfill --days 7 --json
+.venv/bin/btc-intelligence derivatives-run --seconds 1830 --drill-after 360
+```
+
+`--drill-after` 仅在验收时使用，会主动关闭本次任务的成交连接。常规持续运行省略两个时间参数，Ctrl+C 或 SIGTERM 停止。可用 `--exchange binance` 或 `--exchange bybit` 单独运行或查询。默认保留 7 天短期数据；`--retain-days 7 --archive` 开启清理前按日压缩归档。历史、长周期和质量记录另行保留。
+
+```bash
+.venv/bin/btc-intelligence derivatives-status --json
+.venv/bin/btc-intelligence derivatives-sources --exchange binance --json
+.venv/bin/btc-intelligence derivatives-latest --json
+.venv/bin/btc-intelligence derivatives-stats --hours 24 --json
+.venv/bin/btc-intelligence derivatives-report --hours 24 --json
+```
+
+后台验证会独立运行 86400 秒并自动退出。让 Mac 保持唤醒和联网。控制脚本使用工作树自己的虚拟环境和任务身份，仅停止它启动的任务。
+
+```bash
+./scripts/m3a start 86400
+./scripts/m3a status
+./scripts/m3a log
+./scripts/m3a report > data/derivatives-validation.json
+```
+
+如需提前结束，执行 `./scripts/m3a stop`。运行日志另见 `logs/derivatives/collector.log`。按次复验时从 status 读取 run.start_ms，用 `derivatives-report --run-start 毫秒值` 替代滚动窗口。停止后旧盘口不会作为有效现价返回。
+
+[公开 API 实测](docs/m3-api-preflight.md) · [采集架构](docs/m3-architecture.md) · [数据口径](docs/m3-data-dictionary.md) · [短窗验收](docs/m3a-acceptance.md)

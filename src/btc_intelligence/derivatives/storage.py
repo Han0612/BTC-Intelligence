@@ -1,0 +1,160 @@
+"""Single writer, WAL readers. JSON payloads keep exchange-specific provenance."""
+
+import fcntl
+import gzip
+import json
+import logging
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import now
+
+DB = Path("data/derivatives.sqlite3")
+APP = 0x4D334131
+SCHEMA = """
+PRAGMA application_id=0x4D334131;
+PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS events(
+ id INTEGER PRIMARY KEY, exchange TEXT, symbol TEXT DEFAULT 'BTCUSDT',
+ instrument_type TEXT DEFAULT 'linear_perpetual', channel TEXT, source TEXT,
+ event_ms INTEGER, received_ms INTEGER, stored_ms INTEGER, identity TEXT, payload TEXT,
+ UNIQUE(exchange,channel,identity));
+CREATE INDEX IF NOT EXISTS moment ON events(exchange,channel,event_ms);
+CREATE INDEX IF NOT EXISTS receipt ON events(received_ms);
+CREATE TABLE IF NOT EXISTS flows(exchange TEXT, segment INTEGER, period INTEGER, bucket INTEGER,
+ buy REAL,sell REAL,n INTEGER, PRIMARY KEY(exchange,period,segment,bucket)) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS derivative_trade_aggregates AS
+ SELECT *,buy-sell AS delta,sum(buy-sell) OVER (
+ PARTITION BY exchange,period,segment ORDER BY bucket) AS cvd FROM flows;
+CREATE TABLE IF NOT EXISTS gaps(id INTEGER PRIMARY KEY,exchange TEXT,channel TEXT,
+ start_ms INTEGER,end_ms INTEGER,reason TEXT,detected_ms INTEGER);
+CREATE INDEX IF NOT EXISTS outages ON gaps(exchange,channel,start_ms);
+CREATE TABLE IF NOT EXISTS health(exchange TEXT,channel TEXT,at_ms INTEGER,state TEXT,
+ last_ms INTEGER,attempts INTEGER,success INTEGER,errors INTEGER,messages INTEGER,duplicates INTEGER,
+ PRIMARY KEY(exchange,channel,at_ms)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS runs(start_ms INTEGER PRIMARY KEY, end_ms INTEGER,kind TEXT,settings TEXT);
+CREATE TABLE IF NOT EXISTS resources(run INTEGER,at_ms INTEGER,cpu_seconds REAL,rss_bytes INTEGER,disk_bytes INTEGER);
+"""
+
+
+@contextmanager
+def exclusive(path=DB):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    lock = path.with_suffix(".lock")
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def connect(path=DB, readonly=False):
+    if path.is_symlink() or (path.exists() and path.stat().st_nlink != 1):
+        raise ValueError("unsafe database path")
+    for ext in ("-wal", "-shm", "-journal"):
+        if Path(str(path) + ext).is_symlink():
+            raise ValueError("unsafe sidecar")
+    existing = path.exists() and path.stat().st_size > 0
+    db = sqlite3.connect(
+        path.absolute().as_uri() + ("?mode=ro" if readonly else "?mode=rwc"), uri=True, timeout=3
+    )
+    db.row_factory = sqlite3.Row
+    if existing and (
+        db.execute("pragma application_id").fetchone()[0] != APP
+        or db.execute("pragma user_version").fetchone()[0] != 1
+    ):
+        db.close()
+        raise ValueError("not an M3-A database")
+    if not readonly:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.executescript(SCHEMA)
+    return db
+
+
+def encode(obj):
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False)
+
+
+class Writer:
+    def __init__(self, db):
+        self.db = db
+        self.rows = []
+        self.duplicates = {}
+
+    def put(self, ex, ch, t, received, data, key=None, source="ws", segment=None):
+        self.rows.append(
+            (ex, ch, source, t, received, str(t if key is None else key), encode(data), segment)
+        )
+
+    def flush(self):
+        if not self.rows:
+            return
+        try:
+            with self.db as db:
+                stored = now()
+                for ex, ch, src, t, r, key, body, seg in self.rows:
+                    cur = db.execute(
+                        """INSERT INTO events(exchange,channel,source,event_ms,received_ms,
+                       identity,payload,stored_ms) VALUES(?,?,?,?,?,?,?,?)
+                       ON CONFLICT(exchange,channel,identity) DO NOTHING""",
+                        (ex, ch, src, t, r, key, body, stored),
+                    )
+                    if not cur.rowcount:
+                        self.duplicates[ex, ch] = self.duplicates.get((ex, ch), 0) + 1
+                        continue
+                    if ch == "trade":
+                        d = json.loads(body)
+                        buy = d["btc"] if d["side"] == "BUY" else 0
+                        for period in (1000, 60000):
+                            db.execute(
+                                """INSERT INTO flows VALUES(?,?,?,?,?,?,1)
+                              ON CONFLICT DO UPDATE SET buy=buy+excluded.buy,sell=sell+excluded.sell,n=n+1""",
+                                (ex, seg, period, t - t % period, buy, d["btc"] - buy),
+                            )
+        except sqlite3.Error:
+            logging.exception("M3 storage failure, batch retained")
+            raise
+        self.rows.clear()
+
+    def gap(self, ex, ch, start, reason, end=None):
+        with self.db as db:
+            return db.execute(
+                "INSERT INTO gaps VALUES(NULL,?,?,?,?,?,?)", (ex, ch, start, end, reason, now())
+            ).lastrowid
+
+    def recover(self, idx, at):
+        with self.db as db:
+            db.execute("UPDATE gaps SET end_ms=? WHERE id=?", (at, idx))
+
+
+def retain(db, days, archive=False):
+    """Archive expired raw events by receipt day before deleting. Keep minute flows."""
+    cutoff = (now() // 86400000 - days) * 86400000
+    for ch in ("trade", "book", "ticker", "oi", "validation"):
+        while True:
+            rows = db.execute(
+                """SELECT * FROM events WHERE received_ms<? AND channel=?
+                           ORDER BY received_ms LIMIT 5000""",
+                (cutoff, ch),
+            ).fetchall()
+            if not rows:
+                break
+            if archive:
+                date = datetime.fromtimestamp(rows[0]["received_ms"] / 1000, timezone.utc)
+                day = rows[0]["received_ms"] // 86400000
+                rows = [r for r in rows if r["received_ms"] // 86400000 == day]
+                directory = Path("data/archive") / date.strftime("%Y-%m-%d")
+                directory.mkdir(exist_ok=True, parents=True)
+                dest = directory / f"{ch}-{rows[0]['id']}.jsonl.gz"
+                temp = dest.with_suffix(".part")
+                with gzip.open(temp, "wt", compresslevel=3) as f:
+                    for r in rows:
+                        f.write(encode(dict(r)) + "\n")
+                temp.replace(dest)
+            logging.info("retention %s %d archived=%s cutoff=%d", ch, len(rows), archive, cutoff)
+            with db:
+                db.executemany("DELETE FROM events WHERE id=?", [(r["id"],) for r in rows])
+    with db:
+        db.execute("DELETE FROM flows WHERE period=1000 AND bucket<?", (cutoff,))

@@ -60,8 +60,13 @@ def main() -> int:
     status = commands.add_parser("status", help="只读查看数据库条数、来源、缺口和新鲜度")
     status.add_argument("--json", action="store_true", help="输出 JSON 状态")
     add_commands(commands,positive_seconds)
+    from .derivatives.cli import register, dispatch
+
+    register(commands, positive_seconds)
     args = parser.parse_args()
     try:
+        if args.command.startswith("derivatives-"):
+            return asyncio.run(dispatch(args))
         settings = load_settings()
         if args.command in COMMANDS:
             setup_logging(settings)

@@ -1,0 +1,5 @@
+#!/bin/zsh
+set -eu
+umask 077
+cd "${0:A:h:h}"
+exec .venv/bin/python scripts/derivatives_task.py "$@"
