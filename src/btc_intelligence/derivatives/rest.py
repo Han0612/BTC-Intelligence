@@ -1,55 +1,203 @@
 import asyncio
+from collections import Counter
+from email.utils import parsedate_to_datetime
 import logging
 import random
+import re
+import socket
+import ssl
 import time
 import httpx
 from . import REST, now, proxy
 from .normalize import oi, timestamp, number
 from .preflight import ENDPOINTS
+from .storage import encode
+from .quality import mono, server_ms
+
+
+class Cooling(Exception):
+    def __init__(self, state, seconds):
+        self.state = state
+        self.seconds = seconds
+        super().__init__(f"{state}: retry in {seconds:.1f}s")
+
+
+def retry_after(value):
+    if not value:
+        return 0
+    if value.isdecimal():
+        return int(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def transport_reason(exc):
+    cause = exc
+    while cause:
+        if isinstance(cause, socket.gaierror):
+            return "dns"
+        if isinstance(cause, ssl.SSLError):
+            return "tls"
+        cause = cause.__cause__
+    return "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+
+
+def message(body):
+    if not isinstance(body, dict):
+        return ""
+    text = str(body.get("msg") or body.get("retMsg") or "")[:240]
+    return re.sub(
+        r"(?i)https?://\S+|\b(?:\d+\.){3}\d+|[\w.-]+@[\w.-]+|(?:token|key|cookie|secret|signature)\s*[:=]\s*\S+|[\w-]{32,}",
+        "[redacted]",
+        text,
+    )
 
 
 class API:
-    def __init__(self, ex):
+    def __init__(self, ex, db=None):
         self.ex = ex
+        self.db = db
         self.client = httpx.AsyncClient(
             base_url=REST[ex], proxy=proxy(), timeout=12, follow_redirects=False
         )
         self.lock = asyncio.Lock()
         self.allowed = 0
+        self.slot = 0
+        self.breakers = {}
+        self.failures = Counter()
+        self.latest = {}
+
+    def check(self, k):
+        current = time.monotonic()
+        if current < self.allowed:
+            raise Cooling("limited", self.allowed - current)
+        if k in self.breakers:
+            until, state = self.breakers[k]
+            if current < until:
+                raise Cooling(state, until - current)
+
+    async def throttle(self, k):
+        self.check(k)
+        async with self.lock:
+            delay = max(0, self.slot - time.monotonic())
+            self.slot = time.monotonic() + delay + 0.45
+        await asyncio.sleep(delay)
+        self.check(k)
+
+    def audit(self, k, state, d):
+        self.latest[k] = state
+        if state == "ok":
+            self.failures[k] = 0
+        else:
+            self.failures[k] += 1
+        d["consecutive"] = self.failures[k]
+        if state != "ok":
+            logging.warning("%s %s %s %s", self.ex, k, state, encode(d))
+        if self.db is not None:
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO rest_audit VALUES(?,?,?,?,?)",
+                    (self.ex, k, d["received_ms"], state, encode(d)),
+                )
 
     async def get(self, k, **params):
-        path = ENDPOINTS[self.ex][k].split("&limit=")[0]
+        if k == "time":
+            path = "/fapi/v1/time" if self.ex == "binance" else "/v5/market/time"
+        else:
+            path = ENDPOINTS[self.ex][k].split("&limit=")[0]
+        url = self.client.base_url.join(path).copy_merge_params(params)
         for attempt in range(3):
-            async with self.lock:
-                await asyncio.sleep(max(0, self.allowed - time.monotonic()))
-                self.allowed = time.monotonic() + 0.45
+            await self.throttle(k)
+            before = mono()
+            d = dict(
+                path=url.path,
+                params=dict(url.params),
+                attempt=attempt + 1,
+                sent_ms=now(),
+                http=None,
+                code=None,
+            )
+            state = "network"
             try:
-                r = await self.client.get(self.client.base_url.join(path).copy_merge_params(params))
+                async with asyncio.timeout(15):
+                    r = await self.client.get(url)
                 recv = now()
-                if r.status_code in (403, 418, 429, 451):
-                    retry = r.headers.get("Retry-After", "0")
-                    wait = max(
-                        60 if r.status_code == 429 else 600, int(retry) if retry.isdecimal() else 600
-                    )
-                    self.allowed = max(self.allowed, time.monotonic() + wait)
-                    r.raise_for_status()
+                after = mono()
+                d.update(
+                    received_ms=recv,
+                    rtt_ms=after - before,
+                    http=r.status_code,
+                    headers={
+                        key: val[:100]
+                        for key, val in r.headers.items()
+                        if key.startswith(("x-mbx-used", "x-bapi-limit", "retry-after"))
+                    },
+                )
+                try:
+                    j = r.json()
+                except ValueError:
+                    j = None
+                code = j.get("code", j.get("retCode")) if isinstance(j, dict) else None
+                d.update(
+                    code=code,
+                    message=message(j) or ("" if r.is_success else "no public JSON error message"),
+                )
+                wait = retry_after(r.headers.get("Retry-After"))
+                if r.status_code in (429, 418) or code in (10006, -1003):
+                    state = "limited"
+                    self.allowed = time.monotonic() + max(wait, 600 if r.status_code == 418 else 60)
+                elif r.status_code in (403, 451):
+                    state = "restricted"
+                    self.breakers[k] = (time.monotonic() + max(wait, 600), state)
+                elif r.status_code >= 500:
+                    state = "server"
+                elif not r.is_success:
+                    state = "request"
+                elif code not in (0, "0", None):
+                    state = "business"
+                elif j is None:
+                    state = "parse"
+                else:
+                    state = "parse"
+                    if self.ex == "bybit":
+                        j = j["result"]
+                        j = j.get("list", j)
+                    if k == "time":
+                        ts = server_ms(self.ex, j)
+                        j = (d["sent_ms"], recv, before, after, ts)
+                    self.audit(k, "ok", d)
+                    self.breakers.pop(k, None)
+                    return j, recv
                 r.raise_for_status()
-                j = r.json()
-                if self.ex == "bybit":
-                    if j["retCode"] == 10006:
-                        self.allowed = time.monotonic() + 60
-                    if j["retCode"]:
-                        raise ValueError("Bybit code " + str(j["retCode"]))
-                    j = j["result"]
-                    j = j.get("list", j)
-                return j, recv
-            except (httpx.TransportError, httpx.HTTPStatusError) as e:
-                if attempt == 2 or (
-                    isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500
-                ):
+                raise ValueError(f"{state} code={code}")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as e:
+                if isinstance(e, httpx.TransportError):
+                    state = transport_reason(e)
+                if isinstance(e, TimeoutError):
+                    state = "timeout"
+                d.setdefault("received_ms", now())
+                d.setdefault("rtt_ms", mono() - before)
+                d["exception"] = type(e).__name__
+                self.audit(k, state, d)
+                if state in ("restricted", "limited"):
                     raise
-                logging.warning("%s %s retry %s", self.ex, k, type(e).__name__)
-                await asyncio.sleep(2**attempt + random.random())
+                if attempt >= 2 or state not in ("network", "server", "timeout"):
+                    seconds = min(300, 5 * 2 ** min(6, self.failures[k] // 3))
+                    self.breakers[k] = (
+                        time.monotonic()
+                        + max(seconds, retry_after(d.get("headers", {}).get("retry-after"))),
+                        state,
+                    )
+                    raise
+                pause = max(
+                    2**attempt + random.random(), retry_after(d.get("headers", {}).get("retry-after"))
+                )
+                if pause > 8:
+                    self.breakers[k] = (time.monotonic() + pause, state)
+                    raise
+                await asyncio.sleep(pause)
 
 
 # API name, period (ms), max rows. Settlement spacing is not a fixed interval.
@@ -92,7 +240,7 @@ def history_row(ex, ch, x):
     return t, d
 
 
-async def backfill(api, writer, days, only=None):
+async def backfill(api, writer, days, only=None, *, live=False):
     ex = api.ex
     end = now()
     failed = 0
@@ -101,23 +249,75 @@ async def backfill(api, writer, days, only=None):
             continue
         width = step or 3600000
         start = (end - int(days * 86400000)) // width * width
-        while start < end:
-            stop = min(start + width * (limit - 2), end)
+        span = min(width * (limit - 2), 3600000 if live and step else 86400000 * 7)
+        # Resume older pages after interruptions without growing live requests.
+        pending = (
+            writer.db.execute(
+                "SELECT low_ms,high_ms FROM backlog WHERE exchange=? AND channel=?", (ex, ch)
+            ).fetchone()
+            if live
+            else None
+        )
+        if pending:
+            start = max(end - 604800000, min(start, pending[0]))
+        stop = end
+        pages = 0
+        while stop > start:
+            left = max(start, stop - span)
+            if left > start:
+                left = left // width * width
+            state = "ok"
+            count = 0
             try:
-                data, r = await api.get(k, startTime=start, endTime=stop - 1, limit=limit)
-                if not data and stop - start >= (step or 86400000):
+                data, r = await api.get(k, startTime=left, endTime=stop - 1, limit=limit)
+                if not data and stop - left >= (step or 86400000):
                     raise ValueError("empty history")
                 for x in data:
                     t, d = history_row(ex, ch, x)
-                    if ch == "kline" and t + 60000 > r:
+                    if not left <= t < stop or (ch == "kline" and t + 60000 > r):
                         continue
                     writer.put(ex, ch, t, r, d, source="rest:" + k)
+                    count += 1
                 writer.flush()
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as e:
-                logging.warning("history %s %s %s", ex, ch, e)
-                writer.gap(ex, ch, start, type(e).__name__, stop)
+            except (
+                Cooling,
+                httpx.HTTPError,
+                TimeoutError,
+                ValueError,
+                KeyError,
+                TypeError,
+                IndexError,
+            ) as e:
+                state = getattr(e, "state", None) or api.latest.get(k)
+                if state in (None, "ok"):
+                    state = "parse"
+                writer.gap(ex, ch, left, state, stop)
                 failed += 1
-                if api.allowed - time.monotonic() > 10:
-                    return failed
-            start = stop
+            with writer.db as db:
+                db.execute(
+                    "INSERT INTO checkpoints VALUES(?,?,?,?,?,?,?)",
+                    (ex, ch, now(), left, stop, count, state),
+                )
+            pages += 1
+            if live:
+                resume = stop if state != "ok" else left
+                if pending and pages == 1 and state == "ok":
+                    resume = min(resume, pending[1])
+                with writer.db as db:
+                    if resume > start:
+                        db.execute(
+                            "INSERT OR REPLACE INTO backlog VALUES(?,?,?,?)", (ex, ch, start, resume)
+                        )
+                    else:
+                        db.execute("DELETE FROM backlog WHERE exchange=? AND channel=?", (ex, ch))
+                stop = resume
+                if pages >= 3 or state != "ok":
+                    break
+            else:
+                if state != "ok":
+                    if left > start:
+                        writer.gap(ex, ch, start, "deferred", left)
+                    break
+                stop = left
+            await asyncio.sleep(0)
     return failed

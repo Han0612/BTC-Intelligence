@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 from math import ceil
-from . import now
+from . import now, audit, ROUTES
 from .preflight import percentiles
 from .service import LIMIT
 
@@ -22,6 +22,15 @@ def latest_row(db, ex, ch, end):
     t, r, s, src, body = row
     d = json.loads(body)
     d.pop("raw", None)
+    ref = d.pop("clock_id", None)
+    c = db.execute("SELECT * FROM clocks WHERE id=?", (ref,)).fetchone() if ref else None
+    if c:
+        d.update(clock_offset_ms=c["offset_ms"], clock_error_ms=c["error_ms"])
+    d.update(
+        corrected_ms=r - t + c["offset_ms"] if t and c else None,
+        clock_trusted=bool(c),
+        estimated_age_ms=end - t + c["offset_ms"] if c and t else None,
+    )
     if ch == "book":
         for key in ("bids", "asks"):
             d[key] = len(d[key])
@@ -55,33 +64,39 @@ def sources(db, ex, end):
         ):
             d["state"] = "stale"
         result[key] = d
+    if audit.exists(db, "diagnostics"):
+        diag = db.execute(
+            "SELECT details FROM diagnostics WHERE exchange=? AND at_ms<=? ORDER BY at_ms DESC LIMIT 1",
+            (ex, end),
+        ).fetchone()
+        if diag:
+            for k, meta in json.loads(diag[0])["channels"].items():
+                if k in result:
+                    result[k].update(meta)
     return result
 
 
 def coverage(db, ex, ch, start, end):
-    gaps = db.execute(
-        """SELECT count(*) FROM gaps WHERE exchange=? AND channel=?
-        AND start_ms<? AND coalesce(end_ms,?)>?""",
-        (ex, ch, end, end, start),
-    ).fetchone()[0]
-    first = db.execute(
-        "SELECT min(at_ms) FROM health WHERE exchange=? AND channel=? AND state='ok'", (ex, ch)
-    ).fetchone()[0]
-    states = db.execute(
-        """SELECT count(*),sum(state!='ok') FROM health WHERE exchange=? AND channel=?
-                     AND at_ms>? AND at_ms<=?""",
+    gaps = len(audit.intervals(db, ex, ch, start, end))
+    rows = db.execute(
+        """SELECT at_ms,state FROM health WHERE exchange=? AND channel=?
+                       AND at_ms BETWEEN ? AND ? ORDER BY at_ms""",
         (ex, ch, start, end),
+    ).fetchall()
+    prev = db.execute(
+        """SELECT at_ms,state FROM health WHERE exchange=? AND channel=?
+                     AND at_ms<? ORDER BY at_ms DESC LIMIT 1""",
+        (ex, ch, start),
     ).fetchone()
-    return {
-        "gaps": gaps,
-        "monitored": bool(
-            first
-            and first <= start
-            and not gaps
-            and not states[1]
-            and states[0] >= 0.9 * (end - start) / 2100
-        ),
-    }
+    if prev and start - prev[0] < 4000 and (not rows or rows[0][0] > start):
+        rows.insert(0, (start, prev[1]))
+    u = audit.uptime(rows, start, end, set())
+    return dict(
+        gaps=gaps,
+        monitored=not gaps and u["ok_ms"] == end - start,
+        observed_ms=u["ok_ms"],
+        unmonitored_ms=u["unmonitored_ms"],
+    )
 
 
 def snapshot(db, ex, end, health):
@@ -92,12 +107,42 @@ def snapshot(db, ex, end, health):
     for ch, x in result.items():
         if x:
             x["channel_state"] = health.get(ch, {}).get("state", "unknown")
-            if ch != "liquidation":
-                x["current"] = (
-                    x["channel_state"] == "ok" and end - (x["event_ms"] or x["received_ms"]) <= LIMIT[ch]
+            age = (
+                x["estimated_age_ms"]
+                if x["estimated_age_ms"] is not None
+                else end - x["received_ms"]
+            )
+            x["current"] = bool(
+                x["channel_state"] == "ok"
+                and 0 <= age <= LIMIT[ch]
+                and 0 <= end - x["received_ms"] <= LIMIT[ch]
+                and (x["clock_trusted"] or x["age_ms"] is None or x["age_ms"] <= LIMIT[ch])
+            )
+            x["age_basis"] = "corrected" if x["clock_trusted"] else "receipt_only"
+            x["last_valid_ms"] = x["event_ms"] or x["received_ms"]
+            x["missing_reason"] = (
+                None
+                if x["current"]
+                else health.get(ch, {}).get("reason")
+                or (
+                    "stale_or_clock_uncertain" if x["channel_state"] == "ok" else x["channel_state"]
                 )
+            )
     if result["book"] and not result["book"]["current"]:
-        result["book"] = {"current": False, "last_valid_ms": result["book"]["event_ms"]}
+        result["book"] = {
+            k: v
+            for k, v in result["book"].items()
+            if k
+            in (
+                "current",
+                "last_valid_ms",
+                "channel_state",
+                "missing_reason",
+                "age_ms",
+                "received_ms",
+                "age_basis",
+            )
+        }
     result["latest_flows"] = {}
     for period in (1000, 60000):
         row = db.execute(
@@ -131,7 +176,14 @@ def snapshot(db, ex, end, health):
             (ch, ex, end, end),
         ).fetchone()
         if row:
-            result["ratios"][ch] = dict(event_ms=row[0], ratio=row[1])
+            state = health.get(ch, {}).get("state", "unknown")
+            result["ratios"][ch] = dict(
+                event_ms=row[0],
+                ratio=row[1],
+                age_ms=end - row[0],
+                channel_state=state,
+                current=state == "ok" and 0 <= end - row[0] <= LIMIT[ch],
+            )
     if result["oi"]:
         t = result["oi"]["event_ms"]
         deltas = {}
@@ -161,18 +213,39 @@ def snapshot(db, ex, end, health):
             data["observed"] = {
                 s: dict(n=n, btc=q, estimated_usdt=v, last_ms=t) for s, n, q, v, t in groups
             }
+            data["window_state"] = (
+                "gap"
+                if data["gaps"]
+                else (
+                    "unmonitored"
+                    if not data["observed_ms"]
+                    else (
+                        "partial"
+                        if not data["monitored"]
+                        else "observed" if data["observed"] else "monitored_zero"
+                    )
+                )
+            )
             if ch == "trade":
                 buy, sell = [data["observed"].get(k, {}).get("btc") for k in ("BUY", "SELL")]
                 data["delta_btc"] = buy - sell if buy is not None and sell is not None else None
                 data["ratio"] = buy / sell if buy is not None and sell else None
             else:
-                data["coverage"] = "partial_snapshot" if ex == "binance" else "public_allLiquidation"
+                data["coverage"] = (
+                    "partial_snapshot" if ex == "binance" else "public_allLiquidation"
+                )
             wins[m] = data
         result[field] = wins if ch != "trade" else wins[5]
+    result["missing"] = {
+        k: health.get(k, {}).get("reason") or health.get(k, {}).get("state", "unmonitored")
+        for k in (*ROUTES[ex][1], "oi", "validation")
+        if result[k] is None
+    }
     return result
 
 
-def availability(db, ex, start, end):
+def availability(db, ex, start, end, sleep=()):
+    witness = audit.network_evidence(db, start, end)
     result = {}
     for ch in LIMIT:
         rows = db.execute(
@@ -180,13 +253,14 @@ def availability(db, ex, start, end):
           FROM health WHERE exchange=? AND channel=? AND at_ms BETWEEN ? AND ? ORDER BY at_ms""",
             (ex, ch, start, end),
         ).fetchall()
-        if not rows:
+        if not rows and ch not in (*ROUTES[ex][1], "oi"):
             continue
-        ok = 0
-        for i, row in enumerate(rows):
-            following = rows[i + 1][0] if i + 1 < len(rows) else end
-            if row[1] == "ok":
-                ok += min(following - row[0], 4000)
+        drills = [
+            (a, b or end)
+            for a, b, reason in audit.intervals(db, ex, ch, start, end)
+            if "M3 recovery drill" in reason
+        ]
+        u = audit.uptime(rows, start, end, witness, drills, sleep)
         # Counters restart on every invocation. Include only changes inside this window.
         previous = db.execute(
             """SELECT attempts,success,errors,messages,duplicates,state FROM health
@@ -202,8 +276,17 @@ def availability(db, ex, start, end):
             prev = values if row[1] != "stopped" else [0] * 5
         attempts, success, errors, messages, dups = counts
         result[ch] = dict(
-            ok_ms=ok,
-            availability=round(ok / max(1, end - start), 6),
+            **u,
+            # Time between last valid reception and first valid data after a failure.
+            # Separate from sampled health coverage (usually a two second grid).
+            drill_recovery_ms=[
+                b - a
+                for a, b, reason in audit.intervals(db, ex, ch, start, end)
+                if "M3 recovery drill" in reason
+                and b is not None
+                and b <= end
+                and (not rows or rows[-1][1] != "stopped" or b < rows[-1][0])
+            ],
             success=success,
             attempts=attempts,
             success_rate=success / attempts if attempts else None,
@@ -228,7 +311,12 @@ def distribution(counter):
     return result
 
 
-def stats(db, ex, start, end):
+def stats(db, ex, start, end, sleep=()):
+    offsets = (
+        {r[0]: r[1] for r in db.execute("SELECT id,offset_ms FROM clocks WHERE state='trusted'")}
+        if audit.exists(db, "clocks")
+        else {}
+    )
     counts = {
         k: n
         for k, n in db.execute(
@@ -241,17 +329,32 @@ def stats(db, ex, start, end):
     for ch in counts:
         if ch not in ("trade", "book", "liquidation", "ticker", "oi"):
             continue
+        clock_column = "json_extract(payload,'$.clock_id')" if offsets else "NULL"
         rows = db.execute(
-            """SELECT received_ms-event_ms,stored_ms-received_ms
+            f"""SELECT received_ms-event_ms,stored_ms-received_ms,{clock_column}
             FROM events WHERE exchange=? AND channel=? AND received_ms BETWEEN ? AND ?""",
             (ex, ch, start, end),
         )
         recv, write = Counter(), Counter()
-        for lag, commit in rows:
+        adjusted = Counter()
+        for lag, commit, ref in rows:
+            if ref in offsets:
+                adjusted[round(lag + offsets[ref], 2)] += 1
             recv[lag] += 1
             write[commit] += 1
         lat[ch] = dict(
             receive_ms=distribution(recv),
+            corrected_ms=distribution(adjusted),
+            trusted_samples=sum(adjusted.values()),
+            untrusted_samples=sum(recv.values()) - sum(adjusted.values()),
+            confidence=(
+                "trusted"
+                if adjusted and sum(recv.values()) == sum(adjusted.values())
+                else "partial" if adjusted else "untrusted"
+            ),
+            corrected_negative=(
+                sum(n for lag, n in adjusted.items() if lag < 0) if adjusted else None
+            ),
             write_ms=distribution(write),
             negative=sum(n for lag, n in recv.items() if lag < 0),
         )
@@ -276,27 +379,15 @@ def stats(db, ex, start, end):
             (ex, start, end),
         )
     ]
-    periods = {}
-    for ch in ("kline", "oi_5m", "accounts", "top_accounts", "top_positions", "taker_ratio"):
-        step = 60000 if ch == "kline" else 300000
-        n, lo, hi = db.execute(
-            """SELECT count(*),min(event_ms),max(event_ms) FROM events
-           WHERE exchange=? AND channel=? AND event_ms BETWEEN ? AND ?""",
-            (ex, ch, start, end),
-        ).fetchone()
-        if n:
-            expected = (hi - lo) // step + 1
-            periods[ch] = dict(
-                rows=n, first=lo, last=hi, missing=expected - n, missing_rate=(expected - n) / expected
-            )
-    first = db.execute("SELECT min(at_ms) FROM health WHERE exchange=?", (ex,)).fetchone()[0]
-    measured = max(start, first or start)
+    periods = audit.regular(db, ex, start, end)
+    measured = start
     return dict(
         inserted=counts,
         latency=lat,
         rest_vs_ws=sample,
         availability_start_ms=measured,
-        availability=availability(db, ex, measured, end),
+        availability=availability(db, ex, measured, end, sleep),
+        **audit.summary(db, ex, start, end),
         gaps=gaps,
         regular_series=periods,
     )
@@ -319,6 +410,8 @@ def report(db, op, exchanges, hours, run_start=None):
             raise ValueError("unknown run")
         start, end = run_start, run["end_ms"] or end
     out = dict(start_ms=start, end_ms=end, run=dict(run) if run else None)
+    sleep = audit.sleep_evidence(start, end) if op in ("stats", "report") else []
+    out["sleep_intervals"] = sleep
     for ex in exchanges:
         health = sources(db, ex, end)
         data = out[ex] = {}
@@ -327,7 +420,7 @@ def report(db, op, exchanges, hours, run_start=None):
         if op in ("latest", "report"):
             data["latest"] = snapshot(db, ex, end, health)
         if op in ("stats", "report"):
-            data.update(stats(db, ex, start, end))
+            data.update(stats(db, ex, start, end, sleep))
     if op in ("status", "stats", "report"):
         out["integrity"] = db.execute("PRAGMA quick_check").fetchone()[0]
         if run:

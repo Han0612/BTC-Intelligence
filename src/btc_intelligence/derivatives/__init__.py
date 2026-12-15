@@ -1,9 +1,27 @@
 """Public BTC linear perpetual market data. UTC milliseconds throughout."""
 
+import logging
 import time
 from urllib.request import getproxies
 
 import websockets
+from websockets.asyncio.client import ClientConnection
+
+
+class MarketConnection(ClientConnection):
+    """TLS failure can precede connection_made on the proxy path in 16.x."""
+
+    def connection_lost(self, exc):
+        if self.connection_lost_waiter.done():
+            return
+        if not hasattr(self, "recv_messages"):
+            logging.warning("WS closed before TLS setup completed: %s", type(exc).__name__)
+            self.protocol.receive_eof()
+            self.set_recv_exc(exc or ConnectionResetError("TLS setup interrupted"))
+            self.connection_lost_waiter.set_result(None)
+            return
+        super().connection_lost(exc)
+
 
 REST = {
     "binance": "https://fapi.binance.com",
@@ -58,6 +76,7 @@ def socket(ex, channel):
     return websockets.connect(
         url,
         proxy=proxy(),
+        create_connection=MarketConnection,
         open_timeout=15,
         close_timeout=3,
         ping_interval=15,

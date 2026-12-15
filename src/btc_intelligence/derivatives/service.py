@@ -10,11 +10,11 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from pathlib import Path
 
 from . import now, socket, subscription, ROUTES
 from .normalize import Book, Ticker, oi, trade, liquidation, timestamp, number
-from .rest import API, HISTORY, backfill
+from .rest import API, HISTORY, backfill, Cooling
+from .quality import Clock, mono
 from .storage import DB, Writer, connect, encode, exclusive, retain
 
 LIMIT = {
@@ -26,6 +26,8 @@ LIMIT = {
     "validation": 150000,
     "interval": 7200000,
     "history": 900000,
+    "clock": 120000,
+    **{ch: 900000 for entries in HISTORY.values() for ch in entries},
 }
 
 
@@ -38,12 +40,20 @@ class Health:
     messages: int = 0
     outage: int | None = None
 
+    stage: str = "starting"
+    steady: int = 0
+    connected: bool = False
+    subscribed: bool = False
+    reason: str | None = None
+    seen: int = 0
+
     def state(self, t, ch):
         if self.outage:
-            return "down"
+            return self.stage if self.stage != "starting" else "down"
         if not self.last:
-            return "starting"
-        return "stale" if t - self.last > LIMIT[ch] else "ok"
+            return self.stage
+        age = mono() - self.steady if self.steady else t - self.last
+        return "stale" if age > LIMIT[ch] else "ok"
 
 
 def delay(n):
@@ -54,35 +64,66 @@ class Feed:
     def __init__(self, ex, writer, start):
         self.ex = ex
         self.w = writer
-        self.api = API(ex)
+        self.api = API(ex, writer.db)
+        self.clock = writer.clocks[ex] = Clock()
         self.start = start
-        self.health = {k: Health() for k in LIMIT if k != "interval" or ex == "binance"}
+        self.health = {
+            k: Health() for k in (*ROUTES[ex][1], "oi", "validation", "clock", *HISTORY[ex])
+        }
+        if ex == "binance":
+            self.health["interval"] = Health()
+        self.loop_lag = 0
+        self.pause = None
+        self.generation = 0
         self.hours = None
         self.last = {}
         self.segment = start
         self.agg_id = None
+        self.oi_time = None
         self.previous_time = None
         self.published = {}
         self.sockets = {}
         self.repairs = set()
+
+    def watch(self, wall, steady):
+        previous = self.clock.anchor
+        if self.clock.observe(wall, steady) and previous:
+            jump = wall - previous[0] - (steady - previous[1])
+            logging.warning("%s clock or execution discontinuity delta=%d ms", self.ex, jump)
+            if wall - previous[0] > 5000 or steady - previous[1] > 5000:
+                self.generation += 1
+                self.pause = [previous[0], wall]
+                for ch in ROUTES[self.ex][1]:
+                    self.bad(ch, "runtime interruption", "recovering")
 
     def good(self, ch, r, n=1):
         h = self.health[ch]
         if h.outage:
             self.w.recover(h.outage, r)
             h.outage = None
+        if ch in self.sockets:
+            # The first valid frame can also expose an aggregate-ID gap.
+            # Keep the gap, but don't mark the new connection as disconnected.
+            h.connected = h.subscribed = True
         h.last = r
+        h.steady = mono()
+        h.stage = "ok"
+        h.reason = None
         h.messages += n
 
-    def bad(self, ch, reason):
+    def bad(self, ch, reason, state="failed"):
         h = self.health[ch]
         h.errors += 1
+        h.stage = state
+        h.reason = reason
+        if ch in ROUTES[self.ex][1]:
+            h.connected = h.subscribed = False
         if not h.outage:
             h.outage = self.w.gap(self.ex, ch, h.last or self.start, reason)
         if ch == "trade":
             self.segment = now()
         if ch == "ticker" and self.ex == "bybit":
-            self.bad("oi", reason)
+            self.bad("oi", reason, state)
         self.last.pop(ch, None)
         logging.warning("%s %s %s", self.ex, ch, reason)
 
@@ -97,6 +138,12 @@ class Feed:
         mark = tick[1]["mark"] if tick and abs(tick[0] - t) <= 10000 else None
         d = oi(value, self.ex, mark, single)
         d.update(raw=raw, mark_ms=tick[0] if mark else None)
+        if self.ex == "binance":
+            if self.oi_time is not None and self.oi_time >= t:
+                if self.health["oi"].steady and mono() - self.health["oi"].steady < LIMIT["oi"]:
+                    return
+                raise ValueError("OI timestamp stale")
+            self.oi_time = t
         self.w.put(self.ex, "oi", t, r, d, source=source)
         self.last["oi"] = (t, d)
         self.good("oi", r)
@@ -107,7 +154,9 @@ class Feed:
             for page in range(60):
                 if page:
                     await asyncio.sleep(1)
-                data, r = await self.api.get("trade", fromId=first, limit=min(1000, last - first + 1))
+                data, r = await self.api.get(
+                    "trade", fromId=first, limit=min(1000, last - first + 1)
+                )
                 if not data:
                     break
                 for x in data:
@@ -212,69 +261,129 @@ class Feed:
                     self.health["oi"].attempts = self.health["oi"].success = 1
         self.good(ch, r, n)
 
+    async def stream(self, ch, ws):
+        h = self.health[ch]
+        sub = subscription(self.ex, ch)
+        h.connected = True
+        h.success += 1
+        h.stage = "connected"
+        if sub:
+            await ws.send(encode(sub))
+        else:
+            h.subscribed = True
+        parser = Book(self.ex) if ch == "book" else Ticker(self.ex)
+        generation = self.generation
+        if ch == "book" and not sub:
+            snapshot, _ = await self.api.get("book", limit=1000)
+            parser.seed(snapshot)
+        deadline = mono() + 23000 * 3600 + random.randrange(1200000)
+        ping = mono() + 15000
+        pending = None
+        last_data = mono()
+        while True:
+            current = mono()
+            if current >= deadline:
+                raise TimeoutError("planned rotation")
+            if generation != self.generation:
+                raise TimeoutError("resume resync")
+            if pending and current - pending > 10000:
+                raise TimeoutError("application heartbeat timeout")
+            if sub and current >= ping:
+                await asyncio.wait_for(ws.send('{"op":"ping"}'), 3)
+                pending = current
+                ping = current + 15000
+            if ch == "liquidation" and h.subscribed:
+                # First acknowledgment plus the protocol ping watchdog; an empty
+                # stream must never be treated as a stream of zero-valued events.
+                self.good(ch, now(), 0)
+            try:
+                raw = await asyncio.wait_for(
+                    ws.recv(),
+                    (
+                        min(3, max(0.01, (LIMIT[ch] - current + last_data) / 1000))
+                        if ch != "liquidation"
+                        else 3
+                    ),
+                )
+            except TimeoutError:
+                if mono() - last_data > LIMIT[ch] and (ch != "liquidation" or not h.subscribed):
+                    raise TimeoutError("data stale")
+                continue
+            r = now()
+            self.watch(r, mono())
+            if generation != self.generation:
+                raise TimeoutError("resume resync")
+            j = json.loads(raw)
+            if j.get("success") is False:
+                raise ValueError("subscription rejected")
+            if "op" in j:
+                if j["op"] == "subscribe" and j.get("success"):
+                    h.subscribed = True
+                    h.stage = "subscribed"
+                if j["op"] in ("ping", "pong") and (
+                    j.get("ret_msg") == "pong" or j["op"] == "pong"
+                ):
+                    pending = None
+                if mono() - last_data > LIMIT[ch] and (ch != "liquidation" or not h.subscribed):
+                    raise TimeoutError("data stale")
+                continue
+            if sub and j.get("topic") != ROUTES[self.ex][1][ch]:
+                raise ValueError("topic mismatch")
+            h.subscribed = True
+            if ch == "book":
+                age = r - int(j.get("E", j.get("ts")))
+                estimate = self.clock.estimate(mono())
+                if estimate:
+                    age += estimate[0]
+                if age > LIMIT[ch]:
+                    raise TimeoutError("old depth stream")
+            h.seen = r
+            old = h.messages
+            self.message(ch, j, r, parser)
+            if h.messages != old:
+                last_data = mono()
+            elif mono() - last_data > LIMIT[ch]:
+                raise TimeoutError("no valid update")
+            await asyncio.sleep(0)
+
     async def listen(self, ch):
         ex = self.ex
         h = self.health[ch]
         failures = 0
         while True:
-            h.attempts += 1
             count = h.messages
             try:
+                if ch == "book" and ex == "binance":
+                    self.api.check("book")
+                h.stage = "recovering" if h.errors else "starting"
+                h.attempts += 1
                 async with socket(ex, ch) as ws:
                     self.sockets[ch] = ws
-                    sub = subscription(ex, ch)
-                    if sub:
-                        await ws.send(encode(sub))
-                    h.success += 1
-                    parser = Book(ex) if ch == "book" else Ticker(ex)
-                    if ch == "book" and not sub:
-                        # websockets buffers ordered deltas during the REST snapshot.
-                        snapshot, _ = await self.api.get("book", limit=1000)
-                        parser.seed(snapshot)
-                    deadline = time.monotonic() + 23 * 3600 + random.uniform(0, 1200)
-                    ping = time.monotonic() + 15
-                    last_data = now()
-                    subscribed = not sub
-                    while True:
-                        if time.monotonic() > deadline:
-                            raise TimeoutError("planned rotation")
-                        if sub and time.monotonic() >= ping:
-                            await ws.send('{"op":"ping"}')
-                            ping = time.monotonic() + 15
-                        if ch == "liquidation" and subscribed:
-                            self.good(ch, now(), 0)
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), 3)
-                        except TimeoutError:
-                            if now() - last_data > LIMIT[ch] and (ch != "liquidation" or not subscribed):
-                                raise TimeoutError("data stale")
-                            continue
-                        r = now()
-                        j = json.loads(raw)
-                        if j.get("success") is False:
-                            raise ValueError("subscription rejected")
-                        if "op" in j:
-                            if j["op"] == "subscribe":
-                                subscribed = True
-                            continue
-                        if sub and j.get("topic") != ROUTES[ex][1][ch]:
-                            raise ValueError("topic mismatch")
-                        subscribed = True
-                        if ch == "book" and r - int(j.get("E", j.get("ts"))) > LIMIT["book"]:
-                            raise TimeoutError("old depth stream")
-                        self.message(ch, j, r, parser)
-                        last_data = r
+                    await self.stream(ch, ws)
             except sqlite3.Error:
                 raise
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                self.bad(ch, type(e).__name__ + " " + str(e)[:120])
+                status = getattr(getattr(e, "response", None), "status_code", 0)
+                state = getattr(e, "state", None) or (
+                    "restricted"
+                    if status in (403, 451)
+                    else (
+                        "limited"
+                        if status in (418, 429)
+                        else "invalid" if isinstance(e, ValueError) else "failed"
+                    )
+                )
+                self.bad(ch, type(e).__name__ + " " + str(e)[:100], state)
                 failures = 0 if count != h.messages else failures + 1
-                pause = delay(failures)
-                if getattr(getattr(e, "response", None), "status_code", 0) in (403, 418, 429, 451):
-                    pause = 600
-                await asyncio.sleep(pause)
+                pause = max(delay(failures), getattr(e, "seconds", 0))
+                if status in (403, 418, 429, 451):
+                    pause = max(pause, 600)
             finally:
                 self.sockets.pop(ch, None)
+                h.connected = h.subscribed = False
+            await asyncio.sleep(pause)
 
     async def sample(self, ch):
         ex = self.ex
@@ -286,13 +395,24 @@ class Feed:
             self.hours = number(
                 next(x["fundingIntervalHours"] for x in rows if x["symbol"] == "BTCUSDT")
             )
-        elif ch == "history":
+        elif ch == "clock":
+            samples, _ = await self.api.get("time")
+            self.clock.measure(self.w.db, ex, *samples)
+        elif ch in HISTORY[ex]:
+            key, period, _ = HISTORY[ex][ch]
             previous = self.w.db.execute(
-                "SELECT max(event_ms) FROM events WHERE exchange=? AND channel='kline'", (ex,)
+                "SELECT max(event_ms) FROM events WHERE exchange=? AND channel=?", (ex, ch)
             ).fetchone()[0]
-            days = min(7, max(1 / 24, (now() - previous) / 86400000)) if previous else 7
-            if await backfill(self.api, self.w, days):
+            floor = previous or self.start
+            days = min(7, max(1 / 24, (now() - floor) / 86400000)) if period else 1
+            if await backfill(self.api, self.w, days, ch, live=True):
                 raise ValueError("history incomplete")
+            if period:
+                last = self.w.db.execute(
+                    "SELECT max(event_ms) FROM events WHERE exchange=? AND channel=?", (ex, ch)
+                ).fetchone()[0]
+                if not last or now() - last > period * 2 + 60000:
+                    raise ValueError("series stale")
         else:
             bn = ex == "binance"
             x, r = await self.api.get("ticker" if bn else "tickers")
@@ -321,9 +441,19 @@ class Feed:
         h = self.health[ch]
         if ch == "validation":
             await asyncio.sleep(12)
+        key = (
+            HISTORY[self.ex][ch][0]
+            if ch in HISTORY[self.ex]
+            else {
+                "clock": "time",
+                "validation": "ticker" if self.ex == "binance" else "tickers",
+            }.get(ch, ch)
+        )
         while True:
             start = time.monotonic()
             h.attempts += 1
+            if h.outage:
+                h.stage = "recovering"
             try:
                 await self.sample(ch)
                 h.success += 1
@@ -332,15 +462,25 @@ class Feed:
             except sqlite3.Error:
                 raise
             except Exception as e:
-                self.bad(ch, type(e).__name__ + " " + str(e)[:100])
-            await asyncio.sleep(
-                max(1, min(seconds, 30) if h.outage else seconds - (time.monotonic() - start))
-            )
+                state = getattr(e, "state", None) or self.api.latest.get(key, "failed")
+                if state == "ok":
+                    state = "stale" if "stale" in str(e) else "invalid"
+                self.bad(ch, type(e).__name__ + " " + str(e)[:96], state)
+            wait = min(seconds, 30) if h.outage else seconds
+            if ch == "clock" and not h.outage and h.success < 3:
+                wait = 2
+            try:
+                self.api.check(key)
+            except Cooling as e:
+                # Cooldown is measured from the failure, not the start of the request.
+                wait = max(wait, time.monotonic() - start + e.seconds + random.random())
+            await asyncio.sleep(max(1, wait - (time.monotonic() - start)))
 
     def tasks(self):
-        polls = {"history": 300, "validation": 60}
+        polls = {"clock": 30, "validation": 60}
         if self.ex == "binance":
             polls.update(interval=3600, oi=7)
+        polls.update({ch: 60 if ch == "kline" else 300 for ch in HISTORY[self.ex]})
         return [self.listen(ch) for ch in ROUTES[self.ex][1]] + [
             self.poll(k, v) for k, v in polls.items()
         ]
@@ -368,6 +508,28 @@ def record(feeds, t, start, stopped=False):
                         w.duplicates.get((f.ex, ch), 0),
                     ),
                 )
+            est = f.clock.estimate(mono())
+            details = dict(
+                loop_lag_ms=f.loop_lag,
+                max_pending=w.max_pending,
+                max_flush_ms=w.max_flush_ms,
+                clock_state=f.clock.state,
+                offset=est,
+                pause=f.pause,
+                channels={
+                    k: dict(
+                        connected=h.connected,
+                        subscribed=h.subscribed,
+                        seen=h.seen,
+                        reason=h.reason,
+                        stage=h.stage,
+                    )
+                    for k, h in f.health.items()
+                },
+            )
+            db.execute("INSERT INTO diagnostics VALUES(?,?,?)", (t, f.ex, encode(details)))
+            f.pause = None
+            f.loop_lag = 0
         usage = resource.getrusage(resource.RUSAGE_SELF)
         disk = sum(p.stat().st_size for p in DB.parent.glob(DB.name + "*") if p.exists())
         db.execute(
@@ -384,6 +546,12 @@ async def drill(feed, after):
         await ws.close(code=4001, reason="M3 recovery drill")
 
 
+def maintenance(args):
+    # A dedicated WAL connection keeps compression out of the receive loop.
+    with closing(connect()) as db:
+        retain(db, args.retain_days, args.archive)
+
+
 async def run(args, exchanges):
     os.umask(0o077)
     with exclusive(), closing(connect()) as db:
@@ -398,9 +566,9 @@ async def run(args, exchanges):
         with db:
             db.execute("INSERT INTO runs VALUES(?,NULL,'live',?)", (start, encode(vars(args))))
             for f in feeds:
-                prev = db.execute("SELECT max(at_ms) FROM health WHERE exchange=?", (f.ex,)).fetchone()[
-                    0
-                ]
+                prev = db.execute(
+                    "SELECT max(at_ms) FROM health WHERE exchange=?", (f.ex,)
+                ).fetchone()[0]
                 if prev:
                     prior = db.execute(
                         "SELECT event_ms,identity FROM events WHERE exchange=? AND channel='trade' ORDER BY event_ms DESC,id DESC LIMIT 1",
@@ -414,9 +582,11 @@ async def run(args, exchanges):
                         f.health[ch].outage = w.gap(f.ex, ch, prev, "restart")
         jobs = [asyncio.create_task(c) for f in feeds for c in f.tasks()]
         drills = (
-            [asyncio.create_task(drill(f, args.drill_after)) for f in feeds] if args.drill_after else []
+            [asyncio.create_task(drill(f, args.drill_after)) for f in feeds]
+            if args.drill_after
+            else []
         )
-        check = start
+        check = previous_tick = mono()
         next_clean = start + 86400000
         deadline = time.monotonic() + args.seconds if args.seconds else float("inf")
         logging.info("start %s %s", exchanges, start)
@@ -425,13 +595,18 @@ async def run(args, exchanges):
                 for job in jobs:
                     if job.done():
                         job.result()
+                steady = mono()
+                for f in feeds:
+                    f.loop_lag = max(f.loop_lag, steady - previous_tick - 250)
+                    f.watch(now(), steady)
+                previous_tick = steady
                 w.flush()
                 t = now()
-                if t >= check:
+                if steady >= check:
                     record(feeds, t, start)
-                    check = t + 2000
+                    check = steady + 2000
                 if t >= next_clean:
-                    retain(db, args.retain_days, args.archive)
+                    jobs.append(asyncio.create_task(asyncio.to_thread(maintenance, args)))
                     next_clean = t + 86400000
                 try:
                     await asyncio.wait_for(stop.wait(), 0.25)

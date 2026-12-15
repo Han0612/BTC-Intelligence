@@ -13,7 +13,7 @@ from btc_intelligence.derivatives.storage import DB, connect, exclusive
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / ".venv/bin/btc-intelligence"
-STATE = ROOT / "data/derivatives-task.json"
+STATE = Path("data/derivatives-task.json")
 
 
 def own(state):
@@ -25,7 +25,9 @@ def own(state):
 
 
 def state_for(pid):
-    identity = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart=,args="], text=True).strip()
+    identity = subprocess.check_output(
+        ["ps", "-p", str(pid), "-o", "lstart=,args="], text=True
+    ).strip()
     return dict(pid=pid, identity=identity)
 
 
@@ -33,11 +35,15 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("op", choices=("start", "status", "stop", "report", "log"))
     p.add_argument("seconds", nargs="?", type=int, default=86400)
+    p.add_argument("--profile", choices=("smoke", "stability", "drill"))
     a = p.parse_args()
-    os.chdir(ROOT)
-    (ROOT / "logs").mkdir(exist_ok=True)
+    work = ROOT / "data" / "quality" / a.profile if a.profile else ROOT
+    if a.op == "start":
+        work.mkdir(exist_ok=True, parents=True)
+    os.chdir(work)
+    (work / "logs").mkdir(exist_ok=True)
     DB.parent.mkdir(exist_ok=True)
-    log = ROOT / "logs/derivatives-task.log"
+    log = work / "logs/derivatives-task.log"
     if a.op == "log":
         os.execlp("tail", "tail", "-n", "40", str(log))
     with open("data/m3a-control.lock", "a") as control:
@@ -54,9 +60,14 @@ def main():
                     pass
             except BlockingIOError:
                 p.error("collector or backfill already running")
+            args = [str(CLI), "derivatives-run", "--seconds", str(a.seconds)]
+            if a.profile:
+                args.append("--archive")
+            if a.profile == "drill":
+                args.extend(["--drill-after", "30"])
             with log.open("ab") as f:
                 task = subprocess.Popen(
-                    [str(CLI), "derivatives-run", "--seconds", str(a.seconds)],
+                    args,
                     stdin=subprocess.DEVNULL,
                     stdout=f,
                     stderr=f,
@@ -68,6 +79,15 @@ def main():
             state = state_for(task.pid)
             if not own(state):
                 p.error("cannot verify detached task identity")
+            if a.profile:
+                guard = subprocess.Popen(
+                    ["/usr/bin/caffeinate", "-i", "-w", str(task.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                state["idle_guard_pid"] = guard.pid
             STATE.write_text(json.dumps(state))
             for _ in range(100):
                 if task.poll() is not None:

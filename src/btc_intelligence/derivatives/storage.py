@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import now
+from .quality import mono
 
 DB = Path("data/derivatives.sqlite3")
 APP = 0x4D334131
@@ -36,6 +37,18 @@ CREATE TABLE IF NOT EXISTS health(exchange TEXT,channel TEXT,at_ms INTEGER,state
  last_ms INTEGER,attempts INTEGER,success INTEGER,errors INTEGER,messages INTEGER,duplicates INTEGER,
  PRIMARY KEY(exchange,channel,at_ms)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS runs(start_ms INTEGER PRIMARY KEY, end_ms INTEGER,kind TEXT,settings TEXT);
+CREATE TABLE IF NOT EXISTS clocks(id INTEGER PRIMARY KEY, exchange TEXT, sent_ms INTEGER,
+ recv_ms INTEGER, server_ms INTEGER, rtt_ms INTEGER, sample_offset REAL, offset_ms REAL,
+ error_ms REAL, state TEXT);
+CREATE TABLE IF NOT EXISTS rest_audit(exchange TEXT,endpoint TEXT,at_ms INTEGER,
+ status TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS rest_time ON rest_audit(at_ms);
+CREATE TABLE IF NOT EXISTS backlog(exchange TEXT,channel TEXT,low_ms INTEGER,high_ms INTEGER,
+ PRIMARY KEY(exchange,channel));
+CREATE TABLE IF NOT EXISTS checkpoints(exchange TEXT,channel TEXT,at_ms INTEGER,
+ from_ms INTEGER,to_ms INTEGER,rows INTEGER,state TEXT);
+CREATE TABLE IF NOT EXISTS diagnostics(at_ms INTEGER,exchange TEXT,details TEXT);
+CREATE INDEX IF NOT EXISTS diag_time ON diagnostics(exchange,at_ms);
 CREATE TABLE IF NOT EXISTS resources(run INTEGER,at_ms INTEGER,cpu_seconds REAL,rss_bytes INTEGER,disk_bytes INTEGER);
 """
 
@@ -82,8 +95,14 @@ class Writer:
         self.db = db
         self.rows = []
         self.duplicates = {}
+        self.clocks = {}
+        self.max_pending = 0
+        self.max_flush_ms = 0
 
     def put(self, ex, ch, t, received, data, key=None, source="ws", segment=None):
+        if ex in self.clocks and ch in ("trade", "ticker", "book", "liquidation", "oi"):
+            data = dict(data, clock_id=self.clocks[ex].stamp(mono()))
+        self.max_pending = max(self.max_pending, len(self.rows) + 1)
         self.rows.append(
             (ex, ch, source, t, received, str(t if key is None else key), encode(data), segment)
         )
@@ -91,6 +110,7 @@ class Writer:
     def flush(self):
         if not self.rows:
             return
+        then = mono()
         try:
             with self.db as db:
                 stored = now()
@@ -116,6 +136,7 @@ class Writer:
         except sqlite3.Error:
             logging.exception("M3 storage failure, batch retained")
             raise
+        self.max_flush_ms = max(self.max_flush_ms, mono() - then)
         self.rows.clear()
 
     def gap(self, ex, ch, start, reason, end=None):
@@ -132,7 +153,7 @@ class Writer:
 def retain(db, days, archive=False):
     """Archive expired raw events by receipt day before deleting. Keep minute flows."""
     cutoff = (now() // 86400000 - days) * 86400000
-    for ch in ("trade", "book", "ticker", "oi", "validation"):
+    for ch in ("trade", "recovered_trade", "book", "ticker", "oi", "validation"):
         while True:
             rows = db.execute(
                 """SELECT * FROM events WHERE received_ms<? AND channel=?
@@ -152,6 +173,10 @@ def retain(db, days, archive=False):
                 with gzip.open(temp, "wt", compresslevel=3) as f:
                     for r in rows:
                         f.write(encode(dict(r)) + "\n")
+                with gzip.open(temp, "rt") as check:
+                    verified = [json.loads(line)["id"] for line in check]
+                if verified != [r["id"] for r in rows]:
+                    raise ValueError("archive verification failed")
                 temp.replace(dest)
             logging.info("retention %s %d archived=%s cutoff=%d", ch, len(rows), archive, cutoff)
             with db:
