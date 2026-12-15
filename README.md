@@ -2,7 +2,7 @@
 
 个人使用的 BTC 数据与研究系统。已实现 **M1 真实现货行情**及 **M2 全球新闻、宏观事件与真实社区评论情报**。
 M2 的工程与真实接入证据、受限来源、样本偏差见 [M2 验收记录](docs/m2-acceptance.md)。
-不连接交易账户，不需要交易 API Key，不自动交易。当前停止在 M2，尚未实现 M2.5、M3、M4。
+不连接交易账户，不需要交易 API Key，不自动交易。M3-A 已完成两小时运行并有条件验收。
 
 ## 本地启动
 
@@ -251,4 +251,4 @@ M2 模块位于 `src/btc_intelligence/intelligence/`：
 
 如需提前结束，执行 `./scripts/m3a stop`。运行日志另见 `logs/derivatives/collector.log`。按次复验时从 status 读取 run.start_ms，用 `derivatives-report --run-start 毫秒值` 替代滚动窗口。停止后旧盘口不会作为有效现价返回。
 
-[公开 API 实测](docs/m3-api-preflight.md) · [采集架构](docs/m3-architecture.md) · [数据口径](docs/m3-data-dictionary.md) · [短窗验收](docs/m3a-acceptance.md)
+[公开 API 实测](docs/m3-api-preflight.md) · [采集架构](docs/m3-architecture.md) · [数据口径](docs/m3-data-dictionary.md) · [M3-A 正式验收](docs/m3a-acceptance.md)
