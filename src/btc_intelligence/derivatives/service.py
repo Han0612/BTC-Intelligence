@@ -18,6 +18,12 @@ from .quality import Clock, mono
 from .storage import DB, Writer, connect, encode, exclusive, retain
 
 LIMIT = {
+    "instrument": 45000,
+    "public/instruments": 7200000,
+    "mark": 8000,
+    "index": 10000,
+    "funding": 180000,
+    "candle": 75000,
     "trade": 15000,
     "book": 5000,
     "ticker": 7000,
@@ -84,6 +90,7 @@ class Feed:
         self.published = {}
         self.sockets = {}
         self.repairs = set()
+        self.resume_after = 0
 
     def watch(self, wall, steady):
         previous = self.clock.anchor
@@ -198,7 +205,19 @@ class Feed:
         ex = self.ex
         bn = ex == "binance"
         n = 1
-        if ch == "book":
+        if ch == "candle":
+            from .okx import candle
+
+            frames = [j] if bn else [dict(j, data=[x]) for x in j["data"]]
+            if not frames:
+                raise ValueError("empty candle frame")
+            n = len(frames)
+            for frame in frames:
+                row = candle(ex, frame)
+                if row:
+                    t, d = row
+                    self.w.put(ex, "kline", t, r, d, source="ws:" + ROUTES[ex][1][ch])
+        elif ch == "book":
             if not parser.apply(j):
                 return
             t = timestamp(j["E"] if bn else j["ts"])
@@ -272,6 +291,13 @@ class Feed:
         else:
             h.subscribed = True
         parser = Book(self.ex) if ch == "book" else Ticker(self.ex)
+        ok = self.ex == "okx"
+        quiet = ch in ("liquidation", "instrument")
+        if ok and ch == "book":
+            from .okx import Depth
+
+            parser = Depth(self.contract)
+        early = []
         generation = self.generation
         if ch == "book" and not sub:
             snapshot, _ = await self.api.get("book", limit=1000)
@@ -289,10 +315,10 @@ class Feed:
             if pending and current - pending > 10000:
                 raise TimeoutError("application heartbeat timeout")
             if sub and current >= ping:
-                await asyncio.wait_for(ws.send('{"op":"ping"}'), 3)
+                await asyncio.wait_for(ws.send("ping" if ok else '{"op":"ping"}'), 3)
                 pending = current
                 ping = current + 15000
-            if ch == "liquidation" and h.subscribed:
+            if quiet and h.subscribed:
                 # First acknowledgment plus the protocol ping watchdog; an empty
                 # stream must never be treated as a stream of zero-valued events.
                 self.good(ch, now(), 0)
@@ -301,19 +327,46 @@ class Feed:
                     ws.recv(),
                     (
                         min(3, max(0.01, (LIMIT[ch] - current + last_data) / 1000))
-                        if ch != "liquidation"
+                        if not quiet
                         else 3
                     ),
                 )
             except TimeoutError:
-                if mono() - last_data > LIMIT[ch] and (ch != "liquidation" or not h.subscribed):
+                if mono() - last_data > LIMIT[ch] and (not quiet or not h.subscribed):
                     raise TimeoutError("data stale")
                 continue
             r = now()
             self.watch(r, mono())
             if generation != self.generation:
                 raise TimeoutError("resume resync")
+            if ok and raw == "pong":
+                pending = None
+                continue
             j = json.loads(raw)
+            if ok:
+                if j.get("event") == "error":
+                    raise ValueError(f"OKX {j.get('code')} {j.get('msg')}")
+                if j.get("event") == "notice":
+                    logging.warning("OKX notice code=%s", j.get("code"))
+                    if str(j.get("code")) == "64008":
+                        raise ConnectionError("OKX service restart")
+                    continue
+                if j.get("arg") != sub["args"][0]:
+                    raise ValueError("OKX subscription mismatch")
+                if j.get("event") == "subscribe":
+                    h.subscribed = True
+                    h.stage = "subscribed"
+                    for frame, received in early:
+                        self.message(ch, frame, received, parser)
+                        h.seen = received
+                    early.clear()
+                    continue
+                if not h.subscribed:
+                    # The business endpoint may send its initial candle before the ack.
+                    if len(early) >= 32 or mono() - last_data > 5000:
+                        raise ValueError("missing OKX acknowledgment")
+                    early.append((j, r))
+                    continue
             if j.get("success") is False:
                 raise ValueError("subscription rejected")
             if "op" in j:
@@ -324,14 +377,14 @@ class Feed:
                     j.get("ret_msg") == "pong" or j["op"] == "pong"
                 ):
                     pending = None
-                if mono() - last_data > LIMIT[ch] and (ch != "liquidation" or not h.subscribed):
+                if mono() - last_data > LIMIT[ch] and (not quiet or not h.subscribed):
                     raise TimeoutError("data stale")
                 continue
-            if sub and j.get("topic") != ROUTES[self.ex][1][ch]:
+            if sub and not ok and j.get("topic") != ROUTES[self.ex][1][ch]:
                 raise ValueError("topic mismatch")
             h.subscribed = True
             if ch == "book":
-                age = r - int(j.get("E", j.get("ts")))
+                age = r - int(j["data"][0]["ts"] if ok else j.get("E", j.get("ts")))
                 estimate = self.clock.estimate(mono())
                 if estimate:
                     age += estimate[0]
@@ -342,7 +395,7 @@ class Feed:
             self.message(ch, j, r, parser)
             if h.messages != old:
                 last_data = mono()
-            elif mono() - last_data > LIMIT[ch]:
+            elif not quiet and mono() - last_data > LIMIT[ch]:
                 raise TimeoutError("no valid update")
             await asyncio.sleep(0)
 
@@ -352,6 +405,8 @@ class Feed:
         failures = 0
         while True:
             count = h.messages
+            if self.resume_after > mono():
+                await asyncio.sleep((self.resume_after - mono()) / 1000)
             try:
                 if ch == "book" and ex == "binance":
                     self.api.check("book")
@@ -538,8 +593,18 @@ def record(feeds, t, start, stopped=False):
         )
 
 
-async def drill(feed, after):
+async def drill(feed, after, venue=False):
     await asyncio.sleep(after)
+    if venue:
+        feed.resume_after = mono() + 15000
+        sockets = list(feed.sockets.items())
+        logging.warning("controlled disconnect %s, %d channels", feed.ex, len(sockets))
+        for ch, _ in sockets:
+            feed.bad(ch, "M3 recovery drill", "recovering")
+        await asyncio.gather(
+            *(ws.close(code=4001, reason="M3 recovery drill") for _, ws in sockets)
+        )
+        return
     ws = feed.sockets.get("trade")
     if ws and not ws.close_code:
         logging.warning("controlled disconnect %s trade", feed.ex)
@@ -558,7 +623,9 @@ async def run(args, exchanges):
         retain(db, args.retain_days, args.archive)
         w = Writer(db)
         start = now()
-        feeds = [Feed(e, w, start) for e in exchanges]
+        from .venue import OKXFeed
+
+        feeds = [(OKXFeed if e == "okx" else Feed)(e, w, start) for e in exchanges]
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -582,7 +649,13 @@ async def run(args, exchanges):
                         f.health[ch].outage = w.gap(f.ex, ch, prev, "restart")
         jobs = [asyncio.create_task(c) for f in feeds for c in f.tasks()]
         drills = (
-            [asyncio.create_task(drill(f, args.drill_after)) for f in feeds]
+            [
+                asyncio.create_task(
+                    drill(f, args.drill_after, bool(getattr(args, "drill_exchange", None)))
+                )
+                for f in feeds
+                if getattr(args, "drill_exchange", None) in (None, f.ex)
+            ]
             if args.drill_after
             else []
         )

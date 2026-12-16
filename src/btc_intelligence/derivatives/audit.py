@@ -118,7 +118,7 @@ def network_evidence(db, start, end):
         (start, end),
     ):
         stamps[t].add(ex)
-    return {t for t, venues in stamps.items() if len(venues) == 2}
+    return {t for t, venues in stamps.items() if len(venues) >= 2}
 
 
 def intervals(db, ex, ch, start, end):

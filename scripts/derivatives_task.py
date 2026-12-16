@@ -51,6 +51,8 @@ def main():
         state = json.loads(STATE.read_text()) if STATE.exists() else None
         alive = bool(state and own(state))
         if a.op == "start":
+            if a.profile and DB.exists():
+                p.error("profile already contains evidence")
             if a.seconds < 1:
                 p.error("seconds must be positive")
             if alive:
@@ -64,7 +66,7 @@ def main():
             if a.profile:
                 args.append("--archive")
             if a.profile == "drill":
-                args.extend(["--drill-after", "30"])
+                args.extend(["--drill-after", "35", "--drill-exchange", "okx"])
             with log.open("ab") as f:
                 task = subprocess.Popen(
                     args,

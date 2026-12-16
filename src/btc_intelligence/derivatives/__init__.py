@@ -32,6 +32,7 @@ ROUTES = {
     "binance": (
         "wss://fstream.binance.com/",
         {
+            "candle": "market/ws/btcusdt@kline_1m",
             "trade": "market/ws/btcusdt@aggTrade",
             "ticker": "market/ws/btcusdt@markPrice@1s",
             "book": "public/ws/btcusdt@depth@100ms",
@@ -41,6 +42,7 @@ ROUTES = {
     "bybit": (
         "wss://stream.bybit.com/v5/public/linear",
         {
+            "candle": "kline.1.BTCUSDT",
             "trade": "publicTrade.BTCUSDT",
             "ticker": "tickers.BTCUSDT",
             "book": "orderbook.50.BTCUSDT",
@@ -48,14 +50,18 @@ ROUTES = {
         },
     ),
     "okx": (
-        "wss://ws.okx.com:8443/ws/v5/public",
+        "wss://ws.okx.com/ws/v5/public",
         {
             "trade": "trades",
-            "ticker": "mark-price",
-            "book": "books5",
+            "ticker": "tickers",
+            "mark": "mark-price",
+            "index": "index-tickers",
+            "funding": "funding-rate",
+            "candle": "candle1m",
+            "instrument": "instruments",
+            "book": "books",
             "liquidation": "liquidation-orders",
             "oi": "open-interest",
-            "funding": "funding-rate",
         },
     ),
 }
@@ -73,6 +79,8 @@ def proxy():
 def socket(ex, channel):
     base, topics = ROUTES[ex]
     url = base + (topics[channel] if ex == "binance" else "")
+    if ex == "okx" and channel == "candle":
+        url = base.replace("/public", "/business")
     return websockets.connect(
         url,
         proxy=proxy(),
@@ -93,7 +101,9 @@ def subscription(ex, channel):
         arg = topic
     else:
         arg = {"channel": topic}
-        if channel == "liquidation":
+        if channel == "index":
+            arg["instId"] = "BTC-USDT"
+        elif channel in ("liquidation", "instrument"):
             arg["instType"] = "SWAP"
         else:
             arg["instId"] = "BTC-USDT-SWAP"

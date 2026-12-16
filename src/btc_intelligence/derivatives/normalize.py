@@ -211,7 +211,7 @@ class Book:
             raise ValueError("invalid book")
         b, a = [sorted(d.items(), reverse=i == 0) for i, d in enumerate(self.levels)]
         mid = (b[0][0] + a[0][0]) / 2
-        n = 20 if self.ex == "binance" else 50
+        n = {"binance": 20, "bybit": 50, "okx": 400}[self.ex]
         buy, sell = [sum(q for p, q in side[:n]) for side in (b, a)]
         bands = {}
         for bp in (25, 50, 100):

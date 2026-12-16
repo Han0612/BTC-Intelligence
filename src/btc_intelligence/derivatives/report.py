@@ -102,11 +102,21 @@ def coverage(db, ex, ch, start, end):
 def snapshot(db, ex, end, health):
     result = {
         ch: latest_row(db, ex, ch, end)
-        for ch in ("trade", "ticker", "oi", "book", "liquidation", "validation")
+        for ch in (
+            "trade",
+            "ticker",
+            "oi",
+            "book",
+            "liquidation",
+            "validation",
+            "kline",
+            *(("mark", "index", "funding") if ex == "okx" else ()),
+        )
     }
     for ch, x in result.items():
         if x:
-            x["channel_state"] = health.get(ch, {}).get("state", "unknown")
+            key = "candle" if ch == "kline" and x["source"].startswith("ws") else ch
+            x["channel_state"] = health.get(key, {}).get("state", "unknown")
             age = (
                 x["estimated_age_ms"]
                 if x["estimated_age_ms"] is not None
@@ -231,17 +241,26 @@ def snapshot(db, ex, end, health):
                 data["delta_btc"] = buy - sell if buy is not None and sell is not None else None
                 data["ratio"] = buy / sell if buy is not None and sell else None
             else:
-                data["coverage"] = (
-                    "partial_snapshot" if ex == "binance" else "public_allLiquidation"
-                )
+                data["coverage"] = "public_allLiquidation" if ex == "bybit" else "partial_snapshot"
             wins[m] = data
         result[field] = wins if ch != "trade" else wins[5]
     result["missing"] = {
         k: health.get(k, {}).get("reason") or health.get(k, {}).get("state", "unmonitored")
         for k in (*ROUTES[ex][1], "oi", "validation")
-        if result[k] is None
+        if k in result and result[k] is None
     }
     return result
+
+
+def gap_adjusted(unavailable, gaps, start, end):
+    """Combine health downtime with last-valid to first-recovered intervals once."""
+    intervals = list(unavailable) + [(a, b or end) for a, b, _ in gaps]
+    cursor = start
+    missed = 0
+    for a, b in sorted((max(a, start), min(b, end)) for a, b in intervals):
+        missed += max(0, b - max(cursor, a))
+        cursor = max(cursor, b)
+    return round(1 - missed / max(1, end - start), 6)
 
 
 def availability(db, ex, start, end, sleep=()):
@@ -277,6 +296,9 @@ def availability(db, ex, start, end, sleep=()):
         attempts, success, errors, messages, dups = counts
         result[ch] = dict(
             **u,
+            gap_adjusted_availability=gap_adjusted(
+                u["unavailable_ranges"], audit.intervals(db, ex, ch, start, end), start, end
+            ),
             # Time between last valid reception and first valid data after a failure.
             # Separate from sampled health coverage (usually a two second grid).
             drill_recovery_ms=[

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-import socket as net
 import time
 from urllib.parse import urlsplit
 
@@ -47,6 +46,12 @@ ENDPOINTS = {
     "okx": {
         k: "/api/v5/" + k + "?" + p
         for k, p in {
+            "public/instruments": "instType=SWAP&instId=BTC-USDT-SWAP",
+            "public/time": "",
+            "market/ticker": "instId=BTC-USDT-SWAP",
+            "market/history-candles": "instId=BTC-USDT-SWAP&bar=1m&limit=3",
+            "public/funding-rate-history": "instId=BTC-USDT-SWAP&limit=3",
+            "rubik/stat/contracts/open-interest-volume": "ccy=BTC&period=5m",
             "public/open-interest": "instType=SWAP&instId=BTC-USDT-SWAP",
             "public/mark-price": "instType=SWAP&instId=BTC-USDT-SWAP",
             "public/funding-rate": "instId=BTC-USDT-SWAP",
@@ -77,6 +82,15 @@ async def rest(ex, out):
             try:
                 r = await c.get(path)
                 d.update(http=r.status_code, received=now())
+                if not r.is_success:
+                    try:
+                        err = r.json()
+                        d.update(
+                            code=err.get("code", err.get("retCode")),
+                            msg=str(err.get("msg", err.get("retMsg")))[:200],
+                        )
+                    except ValueError:
+                        pass
                 r.raise_for_status()
                 j = r.json()
                 if isinstance(j, dict):
@@ -148,19 +162,59 @@ async def probe(ex, ch, seconds, d, stagger):
                     d["frames"] += 1
                     data = j.get("data", j)
                     for x in data if isinstance(data, list) else [data]:
-                        if ex == "okx" and x.get("instId") != "BTC-USDT-SWAP":
+                        if ex == "okx" and j.get("arg", {}).get("channel") != ROUTES[ex][1][ch]:
+                            continue
+                        if ex == "okx" and ch == "candle":
+                            x = dict(
+                                zip(
+                                    (
+                                        "ts",
+                                        "o",
+                                        "h",
+                                        "l",
+                                        "c",
+                                        "vol",
+                                        "volCcy",
+                                        "volCcyQuote",
+                                        "confirm",
+                                    ),
+                                    x,
+                                )
+                            )
+                        elif (
+                            ex == "okx"
+                            and ch != "book"
+                            and x.get("instId")
+                            != ("BTC-USDT" if ch == "index" else "BTC-USDT-SWAP")
+                        ):
                             continue
                         t = j.get("E") or j.get("ts") or x.get("ts")
                         if ch == "trade":
                             t = x.get("T", t)
                         if ex == "okx" and ch == "liquidation":
                             t = x["details"][0]["ts"]
+                        if ch == "candle":
+                            closed = x["k"]["x"] if ex == "binance" else x["confirm"] in (True, "1")
+                            if closed:
+                                d["closed"] = d.get("closed", 0) + 1
+                        if ex == "okx" and ch == "instrument" and not t:
+                            d["updates"] = d.get("updates", 0) + 1
+                            d["sample"] = str(x)[:900]
+                            continue
+                        if ch == "book" and ex == "okx":
+                            if j.get("action") == "snapshot":
+                                d["depth"] = [len(x["bids"]), len(x["asks"])]
+                            elif x["prevSeqId"] != d.get("seq"):
+                                d["breaks"] = d.get("breaks", 0) + 1
+                            d["seq"] = x["seqId"]
                         if (
                             not t
                             or not isinstance(x, dict)
                             or (
                                 ch == "trade"
-                                and not (x.get("p", x.get("px")) and x.get("q", x.get("v", x.get("sz"))))
+                                and not (
+                                    x.get("p", x.get("px")) and x.get("q", x.get("v", x.get("sz")))
+                                )
                             )
                         ):
                             d["invalid"] += 1
@@ -202,7 +256,7 @@ async def run(seconds=600, exchanges=tuple(REST)):
 
     async def progress():
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(15)
             print(
                 json.dumps(
                     {

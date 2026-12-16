@@ -11,6 +11,8 @@ def mono():
 def server_ms(ex, j):
     if ex == "binance":
         t = int(j["serverTime"])
+    elif ex == "okx":
+        t = int(j[0]["ts"])
     else:
         # Bybit result also has seconds, but they lack millisecond resolution.
         t = int(j["timeNano"]) // 1_000_000

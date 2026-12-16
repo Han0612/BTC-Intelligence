@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import shutil
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,12 @@ CREATE TABLE IF NOT EXISTS checkpoints(exchange TEXT,channel TEXT,at_ms INTEGER,
  from_ms INTEGER,to_ms INTEGER,rows INTEGER,state TEXT);
 CREATE TABLE IF NOT EXISTS diagnostics(at_ms INTEGER,exchange TEXT,details TEXT);
 CREATE INDEX IF NOT EXISTS diag_time ON diagnostics(exchange,at_ms);
+CREATE TABLE IF NOT EXISTS oi_samples(
+ exchange TEXT,period INTEGER,bucket INTEGER,event_ms INTEGER,received_ms INTEGER,btc REAL,
+ source TEXT DEFAULT 'locally_sampled',PRIMARY KEY(exchange,period,bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS turnover(
+ exchange TEXT,bucket INTEGER,segment INTEGER,usdt REAL,late INTEGER,
+ PRIMARY KEY(exchange,bucket,segment)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS resources(run INTEGER,at_ms INTEGER,cpu_seconds REAL,rss_bytes INTEGER,disk_bytes INTEGER);
 """
 
@@ -100,7 +107,16 @@ class Writer:
         self.max_flush_ms = 0
 
     def put(self, ex, ch, t, received, data, key=None, source="ws", segment=None):
-        if ex in self.clocks and ch in ("trade", "ticker", "book", "liquidation", "oi"):
+        if ex in self.clocks and ch in (
+            "trade",
+            "ticker",
+            "book",
+            "liquidation",
+            "oi",
+            "index",
+            "mark",
+            "funding",
+        ):
             data = dict(data, clock_id=self.clocks[ex].stamp(mono()))
         self.max_pending = max(self.max_pending, len(self.rows) + 1)
         self.rows.append(
@@ -116,17 +132,48 @@ class Writer:
                 stored = now()
                 for ex, ch, src, t, r, key, body, seg in self.rows:
                     cur = db.execute(
-                        """INSERT INTO events(exchange,channel,source,event_ms,received_ms,
-                       identity,payload,stored_ms) VALUES(?,?,?,?,?,?,?,?)
+                        """INSERT INTO events(exchange,symbol,channel,source,event_ms,received_ms,
+                       identity,payload,stored_ms) VALUES(?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(exchange,channel,identity) DO NOTHING""",
-                        (ex, ch, src, t, r, key, body, stored),
+                        (
+                            ex,
+                            "BTC-USDT-SWAP" if ex == "okx" else "BTCUSDT",
+                            ch,
+                            src,
+                            t,
+                            r,
+                            key,
+                            body,
+                            stored,
+                        ),
                     )
                     if not cur.rowcount:
                         self.duplicates[ex, ch] = self.duplicates.get((ex, ch), 0) + 1
                         continue
+                    if ch == "oi":
+                        qty = json.loads(body)["btc"]
+                        for period in (60000, 300000, 900000, 3600000):
+                            db.execute(
+                                """INSERT INTO oi_samples(exchange,period,bucket,event_ms,received_ms,btc)
+                            VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET event_ms=excluded.event_ms,
+                            received_ms=excluded.received_ms,btc=excluded.btc WHERE excluded.event_ms>event_ms""",
+                                (ex, period, t - t % period, t, r, qty),
+                            )
                     if ch == "trade":
                         d = json.loads(body)
                         buy = d["btc"] if d["side"] == "BUY" else 0
+                        bucket = t - t % 60000
+                        db.execute(
+                            """INSERT INTO turnover VALUES(?,?,?,?,?)
+                        ON CONFLICT DO UPDATE SET usdt=usdt+excluded.usdt,late=late+excluded.late""",
+                            (
+                                ex,
+                                bucket,
+                                seg,
+                                float(d["amount"]) if "amount" in d else None,
+                                int(r > bucket + 63000),
+                            ),
+                        )
                         for period in (1000, 60000):
                             db.execute(
                                 """INSERT INTO flows VALUES(?,?,?,?,?,?,1)
@@ -153,7 +200,9 @@ class Writer:
 def retain(db, days, archive=False):
     """Archive expired raw events by receipt day before deleting. Keep minute flows."""
     cutoff = (now() // 86400000 - days) * 86400000
-    for ch in ("trade", "recovered_trade", "book", "ticker", "oi", "validation"):
+    budget = int(os.getenv("M3_ARCHIVE_GIB", "20")) * 1024**3
+    used = sum(p.stat().st_size for p in Path("data/archive").rglob("*.gz")) if archive else 0
+    for ch in ("trade", "recovered_trade", "book", "ticker", "index", "mark", "validation"):
         while True:
             rows = db.execute(
                 """SELECT * FROM events WHERE received_ms<? AND channel=?
@@ -162,24 +211,38 @@ def retain(db, days, archive=False):
             ).fetchall()
             if not rows:
                 break
-            if archive:
-                date = datetime.fromtimestamp(rows[0]["received_ms"] / 1000, timezone.utc)
-                day = rows[0]["received_ms"] // 86400000
-                rows = [r for r in rows if r["received_ms"] // 86400000 == day]
-                directory = Path("data/archive") / date.strftime("%Y-%m-%d")
-                directory.mkdir(exist_ok=True, parents=True)
-                dest = directory / f"{ch}-{rows[0]['id']}.jsonl.gz"
-                temp = dest.with_suffix(".part")
-                with gzip.open(temp, "wt", compresslevel=3) as f:
-                    for r in rows:
-                        f.write(encode(dict(r)) + "\n")
-                with gzip.open(temp, "rt") as check:
-                    verified = [json.loads(line)["id"] for line in check]
-                if verified != [r["id"] for r in rows]:
-                    raise ValueError("archive verification failed")
-                temp.replace(dest)
+            if not archive:
+                logging.warning("raw retention skipped without an archive")
+                break
+            date = datetime.fromtimestamp(rows[0]["received_ms"] / 1000, timezone.utc)
+            day = rows[0]["received_ms"] // 86400000
+            rows = [r for r in rows if r["received_ms"] // 86400000 == day]
+            directory = Path("data/archive") / date.strftime("%Y-%m-%d")
+            directory.mkdir(exist_ok=True, parents=True)
+            dest = directory / f"{ch}-{rows[0]['id']}.jsonl.gz"
+            if used >= budget or shutil.disk_usage(directory).free < 4 * 1024**3:
+                raise OSError("archive budget or free space exhausted, retaining raw rows")
+            temp = dest.with_suffix(".part")
+            with gzip.open(temp, "wt", compresslevel=3) as f:
+                for r in rows:
+                    f.write(encode(dict(r)) + "\n")
+            with gzip.open(temp, "rt") as check:
+                verified = [json.loads(line)["id"] for line in check]
+            if verified != [r["id"] for r in rows]:
+                raise ValueError("archive verification failed")
+            used += temp.stat().st_size
+            if dest.exists():
+                with gzip.open(dest, "rt") as previous:
+                    if [json.loads(line) for line in previous] != [dict(r) for r in rows]:
+                        raise OSError("archive collision, retaining raw rows")
+            if used > budget:
+                raise OSError("archive quota or collision, retaining raw rows")
+            temp.replace(dest)
             logging.info("retention %s %d archived=%s cutoff=%d", ch, len(rows), archive, cutoff)
             with db:
                 db.executemany("DELETE FROM events WHERE id=?", [(r["id"],) for r in rows])
     with db:
-        db.execute("DELETE FROM flows WHERE period=1000 AND bucket<?", (cutoff,))
+        db.execute(
+            "DELETE FROM flows WHERE period=1000 AND bucket<?",
+            ((now() // 86400000 - 7) * 86400000,),
+        )

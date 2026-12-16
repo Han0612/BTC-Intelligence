@@ -107,6 +107,8 @@ class API:
             path = "/fapi/v1/time" if self.ex == "binance" else "/v5/market/time"
         else:
             path = ENDPOINTS[self.ex][k].split("&limit=")[0]
+        if self.ex == "okx" and k == "time":
+            path = "/api/v5/public/time"
         url = self.client.base_url.join(path).copy_merge_params(params)
         for attempt in range(3):
             await self.throttle(k)
@@ -164,6 +166,8 @@ class API:
                     if self.ex == "bybit":
                         j = j["result"]
                         j = j.get("list", j)
+                    if self.ex == "okx":
+                        j = j["data"]
                     if k == "time":
                         ts = server_ms(self.ex, j)
                         j = (d["sent_ms"], recv, before, after, ts)
@@ -172,7 +176,14 @@ class API:
                     return j, recv
                 r.raise_for_status()
                 raise ValueError(f"{state} code={code}")
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as e:
+            except (
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                TimeoutError,
+            ) as e:
                 if isinstance(e, httpx.TransportError):
                     state = transport_reason(e)
                 if isinstance(e, TimeoutError):
@@ -192,7 +203,8 @@ class API:
                     )
                     raise
                 pause = max(
-                    2**attempt + random.random(), retry_after(d.get("headers", {}).get("retry-after"))
+                    2**attempt + random.random(),
+                    retry_after(d.get("headers", {}).get("retry-after")),
                 )
                 if pause > 8:
                     self.breakers[k] = (time.monotonic() + pause, state)
@@ -202,6 +214,10 @@ class API:
 
 # API name, period (ms), max rows. Settlement spacing is not a fixed interval.
 HISTORY = {
+    "okx": {
+        "kline": ("market/history-candles", 60000, 100),
+        "settled": ("public/funding-rate-history", None, 100),
+    },
     "binance": {
         "kline": ("kline", 60000, 499),
         "oi_5m": ("openInterestHist", 300000, 499),
@@ -221,6 +237,16 @@ HISTORY = {
 
 
 def history_row(ex, ch, x):
+    if ex == "okx":
+        if ch == "kline":
+            from .okx import candle
+
+            return candle(ex, {"data": [x]})
+        if x["instId"] != "BTC-USDT-SWAP":
+            raise ValueError("instrument")
+        return timestamp(x["fundingTime"]), dict(
+            rate=number(x["realizedRate"], False), kind="settled", raw=x
+        )
     if ch == "kline":
         return timestamp(x[0]), dict(
             zip(("open", "high", "low", "close", "btc"), map(number, x[1:6]))
@@ -230,8 +256,12 @@ def history_row(ex, ch, x):
         return t, dict(rate=number(x["fundingRate"], False), mark=x.get("markPrice"), raw=x)
     t = timestamp(x["timestamp"])
     if ch == "oi_5m":
-        d = oi(x.get("openInterest", x.get("sumOpenInterest")), ex, single=x.get("singleOpenInterest"))
-        d.update(raw=x, reported_value=x.get("sumOpenInterestValue"))
+        d = oi(
+            x.get("openInterest", x.get("sumOpenInterest")), ex, single=x.get("singleOpenInterest")
+        )
+        d.update(
+            raw=x, provenance="exchange_reported", reported_value=x.get("sumOpenInterestValue")
+        )
     else:
         ratio = x.get("longShortRatio", x.get("buySellRatio"))
         if ratio is None and float(x["sellRatio"]) > 0:
@@ -269,11 +299,17 @@ async def backfill(api, writer, days, only=None, *, live=False):
             state = "ok"
             count = 0
             try:
-                data, r = await api.get(k, startTime=left, endTime=stop - 1, limit=limit)
+                if ex == "okx":
+                    data, r = await api.get(k, before=left - 1, after=stop, limit=limit)
+                else:
+                    data, r = await api.get(k, startTime=left, endTime=stop - 1, limit=limit)
                 if not data and stop - left >= (step or 86400000):
                     raise ValueError("empty history")
                 for x in data:
-                    t, d = history_row(ex, ch, x)
+                    row = history_row(ex, ch, x)
+                    if row is None:
+                        continue
+                    t, d = row
                     if not left <= t < stop or (ch == "kline" and t + 60000 > r):
                         continue
                     writer.put(ex, ch, t, r, d, source="rest:" + k)
@@ -306,7 +342,8 @@ async def backfill(api, writer, days, only=None, *, live=False):
                 with writer.db as db:
                     if resume > start:
                         db.execute(
-                            "INSERT OR REPLACE INTO backlog VALUES(?,?,?,?)", (ex, ch, start, resume)
+                            "INSERT OR REPLACE INTO backlog VALUES(?,?,?,?)",
+                            (ex, ch, start, resume),
                         )
                     else:
                         db.execute("DELETE FROM backlog WHERE exchange=? AND channel=?", (ex, ch))
