@@ -168,3 +168,36 @@ def candle(ex, j):
     if t % 60000 or v < 0 or not l <= min(o, c) <= max(o, c) <= h:
         raise ValueError("invalid minute")
     return t, dict(open=o, high=h, low=l, close=c, btc=v, closed=True, raw=j)
+
+
+# Local freshness policy, not an exchange guarantee of delivery time.
+MIN_LAG_MS = -3000
+MAX_LAG_MS = 60000
+LIVE_SQL = f"(exchange!='okx' OR channel!='liquidation' OR received_ms-event_ms BETWEEN {MIN_LAG_MS} AND {MAX_LAG_MS})"
+
+
+def delivery(lag):
+    if lag < MIN_LAG_MS:
+        return "future_or_clock_skew"
+    if lag > MAX_LAG_MS:
+        return "delayed_or_historical"
+    return "realtime_candidate"
+
+
+def mark_pair(x, received, mark):
+    if x["instId"] != SWAP or x["instType"] != "SWAP":
+        raise ValueError("wrong mark instrument")
+    if not mark:
+        raise ValueError("WS mark unavailable")
+    ws_ms, ws_mark = mark
+    rest_ms, rest_mark = timestamp(x["ts"]), number(x["markPx"])
+    if abs(ws_ms - rest_ms) > 3000 or max(abs(received - ws_ms), abs(received - rest_ms)) > 5000:
+        raise ValueError("stale mark pair")
+    return dict(
+        ws_ms=ws_ms,
+        rest_ms=rest_ms,
+        ws_mark=ws_mark,
+        rest_mark=rest_mark,
+        delta_bp=10000 * (ws_mark / rest_mark - 1),
+        raw=x,
+    )

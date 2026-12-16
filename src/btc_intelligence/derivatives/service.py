@@ -405,6 +405,7 @@ class Feed:
         failures = 0
         while True:
             count = h.messages
+            invalidated = False
             if self.resume_after > mono():
                 await asyncio.sleep((self.resume_after - mono()) / 1000)
             try:
@@ -414,7 +415,14 @@ class Feed:
                 h.attempts += 1
                 async with socket(ex, ch) as ws:
                     self.sockets[ch] = ws
-                    await self.stream(ch, ws)
+                    try:
+                        await self.stream(ch, ws)
+                    except ValueError as e:
+                        # Invalidate before awaiting the potentially slow WS close handshake.
+                        if ch == "book":
+                            self.bad(ch, type(e).__name__ + " " + str(e)[:100], "invalid")
+                            invalidated = True
+                        raise
             except sqlite3.Error:
                 raise
             except asyncio.CancelledError:
@@ -430,7 +438,8 @@ class Feed:
                         else "invalid" if isinstance(e, ValueError) else "failed"
                     )
                 )
-                self.bad(ch, type(e).__name__ + " " + str(e)[:100], state)
+                if not invalidated:
+                    self.bad(ch, type(e).__name__ + " " + str(e)[:100], state)
                 failures = 0 if count != h.messages else failures + 1
                 pause = max(delay(failures), getattr(e, "seconds", 0))
                 if status in (403, 418, 429, 451):
@@ -501,7 +510,9 @@ class Feed:
             if ch in HISTORY[self.ex]
             else {
                 "clock": "time",
-                "validation": "ticker" if self.ex == "binance" else "tickers",
+                "validation": {"okx": "public/mark-price", "binance": "ticker", "bybit": "tickers"}[
+                    self.ex
+                ],
             }.get(ch, ch)
         )
         while True:

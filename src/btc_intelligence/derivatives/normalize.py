@@ -168,8 +168,10 @@ class Book:
                 else:
                     dst.pop(p, None)
         bids, asks = self.levels
-        if not bids or not asks or max(bids) >= min(asks):
-            raise ValueError("crossed or empty")
+        if not bids or not asks:
+            raise ValueError("empty bid side" if not bids else "empty ask side")
+        if max(bids) >= min(asks):
+            raise ValueError("crossed book")
         if min(len(bids), len(asks)) < (20 if self.ex == "binance" else 50):
             raise ValueError("insufficient levels")
 

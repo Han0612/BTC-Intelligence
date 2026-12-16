@@ -52,7 +52,7 @@ def verify(db, m):
         liq = m["observed_liquidations"][1440]
         if ex in liq["by_exchange"]:
             original = db.execute(
-                """SELECT payload FROM events WHERE exchange=? AND channel='liquidation'
+                """SELECT payload, received_ms FROM events WHERE exchange=? AND channel='liquidation'
                     AND event_ms>=? AND event_ms<?""",
                 (ex, liq["window_start"], liq["window_end"]),
             )
@@ -60,6 +60,9 @@ def verify(db, m):
             for row in original:
                 raw = json.loads(row[0])["raw"]
                 if ex == "okx":
+                    # Independently use the original detail timestamp.
+                    if not -3000 <= row[1] - int(raw["ts"]) <= 60000:
+                        continue
                     long, qty, price = (
                         raw["side"] == "sell",
                         float(raw["sz"]) * factor,
@@ -154,7 +157,12 @@ def raw_trades(db, ex, window, factor):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--profile", choices=("smoke", "drill", "stability"), required=True)
+    p.add_argument("--profile", choices=("smoke", "drill", "stability", "closeout"), required=True)
+    p.add_argument(
+        "--output-dir",
+        type=Path,
+        help="New directory for reanalysis without replacing original evidence",
+    )
     args = p.parse_args()
     root = Path(__file__).resolve().parents[1] / "data" / "quality" / args.profile
     with closing(connect(root / "data/derivatives.sqlite3", readonly=True)) as db:
@@ -198,6 +206,9 @@ def main():
         full["projected_growth_gib"] = {
             h: h * full["resources"]["growth_bytes"] / 2**30 / hours for h in (24, 168)
         }
+    if args.output_dir:
+        root = args.output_dir
+        root.mkdir(mode=0o700, exist_ok=False)
     for name, data in (("report", full), ("snapshot", snapshot)):
         temp = root / (name + ".tmp")
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))

@@ -21,3 +21,11 @@
 按[Binance 未平仓合约定义](https://www.binance.com/en/academy/articles/what-is-open-interest)和 [OKX 持仓定义](https://www.okx.com/learn/what-is-open-interest)对每份未平仓合约计一次。Binance BTCUSDT openInterest 按 BTC 读取。[Bybit 公开 ticker](https://bybit-exchange.github.io/docs/v5/websocket/public/ticker) 优先用 singleOpenInterest 并检查与双边值的两倍关系，缺少单边值时双边除二。OKX 要求合约为 live、linear、面值币 BTC，张数 × ctVal × ctMult 转 BTC。实测面值 0.01 BTC、乘数 1，逐条对照 oiCcy，不一致拒收。此校验验证单位，无法独立审计交易所内部记账方式。
 
 Binance forceOrder 的卖单对应多仓，按可得的成交均价或订单价估算。Bybit allLiquidation 按仓位方向和破产价记录。OKX 按 sell 对多仓、buy 对空仓并校对 posSide，依 [OKX 当前字段说明](https://www.okx.com/docs-v5/en/) 记录 bkPx 强平标记价。后者和 Binance 都是部分覆盖。数量乘价仅为估算金额，各所数据均为公开观测。
+
+## 收口后的 OKX 时效判定
+
+liquidation-orders 逐项使用 details.ts。原始接收时间减事件时间在 −3,000 至 60,000 毫秒内记为 realtime_candidate，更早记为 future_or_clock_skew，超过上限记为 delayed_or_historical。3 秒沿用快照时钟容差，60 秒取最短分析窗口，均为本地筛选规则，不代表交易所承诺。迟到和真实历史回送无法仅凭时间差区分。pre_run 标明事件时间是否早于该次启动，独立于时效判断。
+
+所有明细照常去重入库。最新事件、观测窗口和实时延迟排除后两类。旧库按同一时间差规则只读重算。delivery_counts 保留分组条数，all_receive_ms 保留全量原始分位数。receive_ms 仅统计候选，corrected_ms 进一步要求时钟可信。预检也逐条分类，messages 对 OKX 强平仅计实时候选。
+
+OKX 标记价配对要求合约匹配，两端事件时间相差不超过 3 秒，且距离 REST 收包均不超过 5 秒。event_skew_ms 统计两端事件时间差，pair_age_ms 为 WS 事件时间与本次 REST 收包的绝对差。

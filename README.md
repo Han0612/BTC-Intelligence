@@ -2,7 +2,7 @@
 
 个人使用的 BTC 数据与研究系统。已实现 **M1 真实现货行情**及 **M2 全球新闻、宏观事件与真实社区评论情报**。
 M2 的工程与真实接入证据、受限来源、样本偏差见 [M2 验收记录](docs/m2-acceptance.md)。
-不连接交易账户，不需要交易 API Key，不自动交易。M3-A 已完成两小时运行并有条件验收。M3-B 新增 OKX 与三所合约聚合，见 [M3-B 验收进度](docs/m3b-acceptance.md)。
+不连接交易账户，不需要交易 API Key，不自动交易。M3-A 已完成两小时运行并有条件验收。M3-B 已完成两小时运行并部分验收，见 [M3-B 验收记录](docs/m3b-acceptance.md)。
 
 ## 本地启动
 
@@ -292,3 +292,12 @@ scripts/m3a report --profile stability
 仅在决定提前结束时执行 `scripts/m3a stop --profile stability`。控制器核对 PID 和启动身份后发送 SIGTERM。提前结束不能计为完成两小时。报告位于 `data/quality/stability/`。快照需同时读取 current、quality_status、included_sources、monitoring 和 clock_trusted。24 小时查询允许部分数据，停止后返回历史快照。
 
 [接口预检](docs/m3b-api-preflight.md) · [架构](docs/m3b-architecture.md) · [数据字典](docs/m3b-data-dictionary.md) · [聚合规则](docs/m3b-aggregation-spec.md) · [验收](docs/m3b-acceptance.md)
+
+
+已有验收证据时，可在新目录复算，保留原报告。目标目录存在时命令会拒绝覆盖。
+
+```bash
+.venv/bin/python scripts/m3b_verify.py --profile stability --output-dir "data/quality/review-$(date +%Y%m%d-%H%M%S)"
+```
+
+OKX 强平实时统计采用候选分组。分析时同时检查 delivery_counts 和 all_receive_ms。详细限制见[数据字典](docs/m3b-data-dictionary.md)。

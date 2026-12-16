@@ -86,7 +86,7 @@ def socket(ex, channel):
         proxy=proxy(),
         create_connection=MarketConnection,
         open_timeout=15,
-        close_timeout=3,
+        close_timeout=0.5 if ex == "binance" and channel == "book" else 3,
         ping_interval=15,
         ping_timeout=10,
         max_queue=128,

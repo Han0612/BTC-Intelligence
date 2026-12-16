@@ -461,3 +461,139 @@ def test_legacy_report_liquidation_coverage(db):
         assert d["observed_liquidations"][5]["coverage"] == (
             "public_allLiquidation" if e == "bybit" else "partial_snapshot"
         )
+
+
+@pytest.mark.parametrize(
+    "lag,expected",
+    [
+        (-3001, "future_or_clock_skew"),
+        (-3000, "realtime_candidate"),
+        (60000, "realtime_candidate"),
+        (60001, "delayed_or_historical"),
+    ],
+)
+def test_delivery_boundaries(lag, expected):
+    assert okx.delivery(lag) == expected
+
+
+def test_mixed_okx_liquidation_details(db):
+    from btc_intelligence.derivatives.report import stats, snapshot, latest_row
+
+    async def receive():
+        w = storage.Writer(db)
+        feed = OKXFeed("okx", w, T - 300000)
+        feed.contract = UNIT
+        try:
+
+            def detail(lag):
+                return dict(ts=str(T - lag), side="sell", posSide="long", bkPx="40000", sz="5")
+
+            frame = dict(
+                data=[
+                    dict(instId=okx.SWAP, details=[detail(56574936), detail(1700), detail(-4000)])
+                ]
+            )
+            feed.message("liquidation", frame, T, None)
+            w.flush()
+        finally:
+            await feed.api.client.aclose()
+
+    asyncio.run(receive())
+    raw = [json.loads(r[0]) for r in db.execute("select payload from events order by id")]
+    assert len(raw) == 3 and raw[0]["pre_run"] and int(raw[0]["raw"]["ts"]) == T - 56574936
+    assert not raw[1]["pre_run"] and raw[2]["delivery"] == "future_or_clock_skew"
+    health(db, "okx", "liquidation")
+    part = stats(db, "okx", T - 300000, T + 5000)["latency"]["liquidation"]
+    assert part["all_receive_ms"][1] == 56574936 and part["receive_ms"] == [1700] * 3
+    assert part["untrusted_samples"] == 1 and part["corrected_ms"] is None
+    assert latest_row(db, "okx", "liquidation", T + 5000)["event_ms"] == T - 1700
+    view = snap(db, ["okx"]).window("liquidation", 1440)
+    assert view["LONG"]["events"] == 1
+    legacy = snapshot(db, "okx", T + 5000, {})["observed_liquidations"][1440]
+    assert legacy["observed"]["LONG"]["n"] == 1
+
+
+def test_legacy_okx_raw_no_delivery_flag(db):
+    from btc_intelligence.derivatives.report import stats, latest_row
+
+    w = storage.Writer(db)
+    w.put("okx", "liquidation", T - 54000000, T, dict(side="SHORT", btc=1, estimated_usdt=1))
+    w.flush()
+    health(db, "okx", "liquidation")
+    lat = stats(db, "okx", T - 60000, T + 4000)["latency"]["liquidation"]
+    assert lat["receive_ms"] is None and lat["delivery_counts"] == {"delayed_or_historical": 1}
+    assert latest_row(db, "okx", "liquidation", T + 4000) is None
+    assert snap(db, ["okx"]).window("liquidation", 1440)["SHORT"]["events"] is None
+
+
+def test_okx_pair_rejects_bad_matches():
+    x = dict(instId=okx.SWAP, instType="SWAP", ts=T, markPx="44000")
+    assert okx.mark_pair(x, T + 100, (T + 200, 44000))["delta_bp"] == 0
+    for raw, r, mark in [
+        (dict(x, instId="BTC-USD-SWAP"), T, (T, 44000)),
+        (x, T, None),
+        (x, T, (T - 3100, 44000)),
+        (x, T + 6000, (T, 44000)),
+    ]:
+        with pytest.raises(ValueError):
+            okx.mark_pair(raw, r, mark)
+
+
+def test_okx_mark_poll(db):
+    from btc_intelligence.derivatives.report import stats
+
+    async def run():
+        w = storage.Writer(db)
+        feed = OKXFeed("okx", w, T)
+
+        async def get(key):
+            assert key == "public/mark-price"
+            return [dict(instId=okx.SWAP, instType="SWAP", ts=T, markPx="44000")], T + 500
+
+        feed.api.get = get
+        feed.last["mark"] = (T - 200, 44004.4)
+        try:
+            assert "validation" in feed.health
+            await feed.sample("validation")
+            w.flush()
+        finally:
+            await feed.api.client.aclose()
+
+    asyncio.run(run())
+    pair = stats(db, "okx", T, T + 1000)["rest_vs_ws"]
+    assert pair["n"] == 1 and pair["event_skew_ms"] == [200] * 3
+    assert pair["abs_mark_bp"][1] == pytest.approx(1)
+
+
+def test_invalid_depth_is_excluded_before_close(db, monkeypatch):
+    async def run():
+        feed = service.Feed("binance", storage.Writer(db), T)
+        observed = []
+
+        class Socket:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                observed.append(feed.health["book"].stage)
+                assert (
+                    db.execute(
+                        "select count(*) from gaps where channel='book' and end_ms is null"
+                    ).fetchone()[0]
+                    == 1
+                )
+                raise asyncio.CancelledError
+
+        async def fail(channel, ws):
+            raise ValueError("empty bid side")
+
+        monkeypatch.setattr(service, "socket", lambda *args: Socket())
+        feed.stream = fail
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await feed.listen("book")
+            assert observed == ["invalid"] and feed.health["book"].errors == 1
+        finally:
+            await feed.api.client.aclose()
+
+    asyncio.run(run())

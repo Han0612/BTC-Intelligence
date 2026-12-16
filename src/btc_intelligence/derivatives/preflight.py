@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .okx import delivery
 from . import REST, ROUTES, now, proxy, socket, subscription
 
 ENDPOINTS = {
@@ -192,7 +193,26 @@ async def probe(ex, ch, seconds, d, stagger):
                         if ch == "trade":
                             t = x.get("T", t)
                         if ex == "okx" and ch == "liquidation":
-                            t = x["details"][0]["ts"]
+                            for detail in x["details"]:
+                                t = int(detail["ts"])
+                                lag = received - t
+                                counts = d.setdefault("delivery_counts", {})
+                                kind = delivery(lag)
+                                counts[kind] = counts.get(kind, 0) + 1
+                                if kind != "realtime_candidate":
+                                    continue
+                                if not delays:
+                                    d.update(
+                                        first_ms=received - d["start"],
+                                        event=t,
+                                        received=received,
+                                        fields=list(detail),
+                                        sample=str(detail)[:900],
+                                    )
+                                delays.append(lag)
+                                d["messages"] += 1
+                                d["last"] = received
+                            continue
                         if ch == "candle":
                             closed = x["k"]["x"] if ex == "binance" else x["confirm"] in (True, "1")
                             if closed:

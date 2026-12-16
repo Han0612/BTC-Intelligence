@@ -6,6 +6,7 @@ from math import ceil
 from . import now, audit, ROUTES
 from .preflight import percentiles
 from .service import LIMIT
+from .okx import LIVE_SQL, delivery
 
 WINDOWS = (1, 5, 15, 60, 1440)
 
@@ -14,7 +15,7 @@ def latest_row(db, ex, ch, end):
     order = "received_ms DESC" if ch == "validation" else "event_ms DESC,id DESC"
     row = db.execute(
         f"""SELECT event_ms,received_ms,stored_ms,source,payload FROM events
-       WHERE exchange=? AND channel=? AND received_ms<=? ORDER BY {order} LIMIT 1""",
+       WHERE exchange=? AND channel=? AND received_ms<=? AND {LIVE_SQL} ORDER BY {order} LIMIT 1""",
         (ex, ch, end),
     ).fetchone()
     if not row:
@@ -213,10 +214,10 @@ def snapshot(db, ex, end, health):
             start = end - 60000 * m
             data = coverage(db, ex, ch, start, end)
             groups = db.execute(
-                """SELECT json_extract(payload,'$.side'),count(*),
+                f"""SELECT json_extract(payload,'$.side'),count(*),
                  sum(json_extract(payload,'$.btc')),sum(json_extract(payload,'$.estimated_usdt')),
                  max(event_ms) FROM events WHERE exchange=? AND channel=?
-                 AND event_ms>? AND event_ms<=? AND received_ms<=? GROUP BY 1""",
+                 AND event_ms>? AND event_ms<=? AND received_ms<=? AND {LIVE_SQL} GROUP BY 1""",
                 (ex, ch, start, end, end),
             )
             data["end_ms"] = end
@@ -359,7 +360,14 @@ def stats(db, ex, start, end, sleep=()):
         )
         recv, write = Counter(), Counter()
         adjusted = Counter()
+        all_delays, classes = Counter(), Counter()
         for lag, commit, ref in rows:
+            if ex == "okx" and ch == "liquidation":
+                all_delays[lag] += 1
+                kind = delivery(lag)
+                classes[kind] += 1
+                if kind != "realtime_candidate":
+                    continue
             if ref in offsets:
                 adjusted[round(lag + offsets[ref], 2)] += 1
             recv[lag] += 1
@@ -380,10 +388,17 @@ def stats(db, ex, start, end, sleep=()):
             write_ms=distribution(write),
             negative=sum(n for lag, n in recv.items() if lag < 0),
         )
+        if all_delays:
+            lat[ch].update(
+                delivery_counts=dict(classes),
+                all_receive_ms=distribution(all_delays),
+                receive_scope="realtime_candidate",
+            )
     checks = list(
         db.execute(
             """SELECT abs(json_extract(payload,'$.delta_bp')),
-       abs(json_extract(payload,'$.ws_ms')-received_ms) FROM events
+       abs(json_extract(payload,'$.ws_ms')-received_ms),
+       abs(json_extract(payload,'$.ws_ms')-json_extract(payload,'$.rest_ms')) FROM events
        WHERE exchange=? AND channel='validation' AND received_ms BETWEEN ? AND ?""",
             (ex, start, end),
         )
@@ -392,6 +407,7 @@ def stats(db, ex, start, end, sleep=()):
         n=len(checks),
         abs_mark_bp=percentiles([x[0] for x in checks]),
         pair_age_ms=percentiles([x[1] for x in checks]),
+        event_skew_ms=percentiles([x[2] for x in checks if x[2] is not None]),
     )
     gaps = [
         dict(x)

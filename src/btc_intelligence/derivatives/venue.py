@@ -12,10 +12,14 @@ class OKXFeed(Feed):
         super().__init__(ex, writer, start)
         self.contract = None
         self.ready = asyncio.Event()
-        del self.health["validation"]
         self.health["public/instruments"] = Health()
 
     async def sample(self, ch):
+        if ch == "validation":
+            rows, r = await self.api.get("public/mark-price")
+            pair = okx.mark_pair(rows[0], r, self.last.get("mark"))
+            self.w.put(self.ex, ch, None, r, pair, r, "rest_vs_ws")
+            return
         if ch != "public/instruments":
             return await super().sample(ch)
         rows, r = await self.api.get(ch)
@@ -44,6 +48,7 @@ class OKXFeed(Feed):
         return [self.listen(ch) for ch in ROUTES[self.ex][1]] + [
             self.poll("public/instruments", 3600),
             self.poll("clock", 30),
+            self.poll("validation", 60),
             self.poll("kline", 60),
             self.poll("settled", 300),
         ]
@@ -81,6 +86,7 @@ class OKXFeed(Feed):
             elif ch == "liquidation":
                 for i, item in enumerate(x["details"]):
                     k, t, d = self.contract.liquidation(item)
+                    d.update(delivery=okx.delivery(r - t), pre_run=t < self.start)
                     self.w.put(self.ex, ch, t, r, d, f"{k}:{i}", source)
                     count += 1
                 continue

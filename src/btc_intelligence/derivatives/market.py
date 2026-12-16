@@ -5,6 +5,7 @@ from statistics import median, mean
 from . import now, audit
 from .report import sources, latest_row
 from .service import LIMIT
+from .okx import LIVE_SQL
 
 MIN = 60000
 VENUES = ("binance", "bybit", "okx")
@@ -415,10 +416,10 @@ class Market:
                 )
             else:
                 rows = self.db.execute(
-                    """SELECT json_extract(payload,'$.side'),count(*),
+                    f"""SELECT json_extract(payload,'$.side'),count(*),
                     sum(json_extract(payload,'$.btc')),sum(json_extract(payload,'$.estimated_usdt'))
                     FROM events WHERE exchange=? AND channel='liquidation' AND event_ms>=?
-                    AND event_ms<? AND received_ms<=? GROUP BY 1""",
+                    AND event_ms<? AND received_ms<=? AND {LIVE_SQL} GROUP BY 1""",
                     (e, start, end, self.at),
                 ).fetchall()
                 if not rows and not obs["complete"]:
