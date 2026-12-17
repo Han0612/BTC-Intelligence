@@ -6,6 +6,8 @@ M2 的工程与真实接入证据、受限来源、样本偏差见 [M2 验收记
 
 ## M3-C 合约市场研究
 
+2026-12-17 核心工程有条件验收通过，预测有效性暂不验收。见[成交对账与封板记录](docs/m3c-acceptance.md)及[后续积累方案](docs/m3c-research-plan.md)。
+
 在独立工作树中使用 Python 3.15 和现有锁定依赖。按 [架构](docs/m3c-architecture.md)、[信号规范](docs/m3c-signal-spec.md)、[字段](docs/m3c-data-dictionary.md) 与 [验证方法](docs/m3c-validation-methodology.md) 解读。另见 [验收记录](docs/m3c-acceptance.md)、[历史市场报告](docs/m3c-market.md) 和 [事件统计](docs/m3c-history.md)。所有阈值均待独立验证，未接入执行交易。
 
 本地使用现有 M3-B 只读副本。数据文件不随源码分发。以下以本次验收文件名为例，输入必须是已核查的 M3 行情库。首次运行会创建专用派生库。重复回放相同时段不修改既有决策。
