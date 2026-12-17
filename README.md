@@ -4,6 +4,45 @@
 M2 的工程与真实接入证据、受限来源、样本偏差见 [M2 验收记录](docs/m2-acceptance.md)。
 不连接交易账户，不需要交易 API Key，不自动交易。M3-A 已完成两小时运行并有条件验收。M3-B 已完成两小时运行并部分验收，见 [M3-B 验收记录](docs/m3b-acceptance.md)。
 
+## M3-C 合约市场研究
+
+在独立工作树中使用 Python 3.15 和现有锁定依赖。按 [架构](docs/m3c-architecture.md)、[信号规范](docs/m3c-signal-spec.md)、[字段](docs/m3c-data-dictionary.md) 与 [验证方法](docs/m3c-validation-methodology.md) 解读。另见 [验收记录](docs/m3c-acceptance.md)、[历史市场报告](docs/m3c-market.md) 和 [事件统计](docs/m3c-history.md)。所有阈值均待独立验证，未接入执行交易。
+
+本地使用现有 M3-B 只读副本。数据文件不随源码分发。以下以本次验收文件名为例，输入必须是已核查的 M3 行情库。首次运行会创建专用派生库。重复回放相同时段不修改既有决策。
+
+```bash
+bin="$PWD/.venv/bin/btc-intelligence"
+src="$PWD/data/stability.sqlite3"
+dest="$PWD/data/signals-final.sqlite3"
+"$bin" signals-replay --input "$src" --store "$dest" --json
+"$bin" signals-status --input "$src" --store "$dest" --json
+"$bin" signals-latest --input "$src" --store "$dest" --json
+"$bin" signals-history --input "$src" --store "$dest" --type BUY_PRESSURE --evidence --json
+"$bin" signals-evaluate --input "$src" --store "$dest" --json
+"$bin" signals-report --input "$src" --store "$dest"
+.venv/bin/python scripts/m3c_verify.py --input "$src" --store "$dest"
+.venv/bin/python scripts/m3c_audit.py --input "$src" --store "$dest"
+.venv/bin/python -m pytest -q
+```
+
+replay、history 可选 --start-ms 和 --end-ms（UTC 毫秒，按决策右边界含两端）。可用 --config 指定另一个 TOML 文件，规则变更请配新库。report 和 evaluate 可附加 --output 指向未使用的 Markdown 文件，配合 --json 可导出 JSON。查询停止的历史任务时 current 为 false。
+
+在线复用正在运行的独立 M3-B 库，切勿对已结束的验收库启动在线模式。下例仅启动信号任务。使用自己的实时库绝对路径，每个采集批次搭配新的派生库。
+
+```bash
+bin="$PWD/.venv/bin/btc-intelligence"
+src="$PWD/data/validation/data/derivatives.sqlite3"
+dest="$PWD/data/validation/signals.sqlite3"
+"$bin" signals-run --input "$src" --store "$dest" --seconds 910 --json &
+worker=$!
+"$bin" signals-status --input "$src" --store "$dest" --json
+# 如需提前结束，仅在本终端确认任务仍在运行时停止
+jobs -l
+# kill -TERM "$worker"
+wait "$worker"
+"$bin" signals-report --input "$src" --store "$dest"
+```
+
 ## 本地启动
 
 需要 Python 3.11+。本机已在项目 `.venv` 内用 Python 3.15.0 验证，未修改全局环境。

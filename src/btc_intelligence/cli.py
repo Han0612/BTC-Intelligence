@@ -63,8 +63,12 @@ def main() -> int:
     from .derivatives.cli import register, dispatch
 
     register(commands, positive_seconds)
+    from .signals.cli import register as signal_commands, dispatch as signal_dispatch
+    signal_commands(commands, positive_seconds)
     args = parser.parse_args()
     try:
+        if args.command.startswith("signals-"):
+            return signal_dispatch(args)
         if args.command.startswith("derivatives-"):
             return asyncio.run(dispatch(args))
         settings = load_settings()
